@@ -1,0 +1,239 @@
+# 云端构建红果短剧镜像包，产出可直接导入极空间 NAS 的 tar / tar.gz
+#
+# 为什么需要它：本机或 NAS 上没有 Docker、或不方便构建时，
+# 让 GitHub Actions 的 ubuntu 机器替我们 build + docker save，
+# 产物下载下来就能在极空间「导入镜像」里用。
+#
+# 用法：
+#   1. 把本目录（Dockerfile.web + 本文件）推到一个你自己的 GitHub 仓库
+#   2. Actions 页面点 "Run workflow"，或直接 push 到 main 自动触发
+#   3. 构建完成后在 Actions 运行详情页底部下载 artifact（zip）
+#   4. 解压得到 hongguo-web-<版本>-amd64.tar.gz，传到 NAS 导入
+
+name: 构建红果短剧镜像包
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "hongguo-web 版本号（对应上游标签 v<版本号>）"
+        required: false
+        default: "1.4.0"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-image.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 构建并导出 amd64 镜像
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 设定版本与产物名
+        id: meta
+        run: |
+          VERSION="${{ inputs.version || '1.4.0' }}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=hongguo-web:${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "base=hongguo-web-${VERSION}-amd64" >> "$GITHUB_OUTPUT"
+          echo "构建版本：${VERSION}"
+
+      - name: 生成 Dockerfile.web（内联，免去单独上传文件）
+        run: |
+          cat > Dockerfile.web <<'DOCKERFILE'
+          # 红果短剧网页版（sunnysky123/hongguo-web）容器化
+          #
+          # 该项目零第三方依赖、纯 JS、无构建步骤，因此容器化只需拷源码 + 跑入口脚本。
+          # 不需要编译 FFmpeg（签名与 CENC 解密都是纯 JS 实现）。
+          #
+          # 构建：
+          #   docker build -t hongguo-web:1.4.0 .
+          #   docker build --build-arg VERSION=1.4.0 -t hongguo-web:1.4.0 .
+
+          FROM node:22-alpine
+
+          ARG VERSION=1.4.0
+
+          # ca-certificates：上游 HTTPS 请求需要
+          RUN apk add --no-cache ca-certificates tzdata
+
+          ENV TZ=Asia/Shanghai
+
+          WORKDIR /app
+
+          # 拉取指定版本源码（浅克隆，不含 .git）
+          RUN apk add --no-cache git \
+           && git clone --depth 1 --branch "v${VERSION}" \
+                https://github.com/sunnysky123/hongguo-web.git /tmp/src \
+           && cp -r /tmp/src/server /tmp/src/web /tmp/src/package.json /app/ \
+           && rm -rf /tmp/src \
+           && apk del git
+
+          # 预置配置：容器内必须监听 0.0.0.0，且不能自动开浏览器（无图形会话）
+          RUN cat > /app/server/config/config.json <<'JSON'
+          {
+            "api": { "host": "0.0.0.0", "port": 8000 },
+            "launcher": { "open_browser": false },
+            "runtime": {
+              "data_dir": "/data",
+              "throttle_ms": 260,
+              "cache": { "max_files": 30, "mem_max": 4096, "mem_max_mb": 128, "img_max_mb": 64, "img_max_kb": 4096 },
+              "download": { "dir": "/downloads", "concurrency": 2 }
+            }
+          }
+          JSON
+
+          # 运行时需要可写的目录
+          #   /downloads          剧集下载成品
+          #   /data               解密缓存（stream-cache）
+          #   /app/server/config  设备身份与密钥 apikeys.json（务必持久化！）
+          RUN mkdir -p /downloads /data /app/server/config \
+           && chown -R node:node /downloads /data /app
+
+          USER node
+
+          # 关键环境变量
+          #   BIND_HOST       覆盖 config.json 的 api.host
+          #   PORT            监听端口
+          #   ADMIN_TOKEN     管理令牌；对外暴露时必须设置
+          #   HONGGUO_DOWNLOAD_DIR        下载目录
+          #   HONGGUO_DOWNLOAD_CONCURRENCY 批量下载并发集数（1-8）
+          #   HG_OPEN_BROWSER 容器内必须为 0
+          ENV BIND_HOST=0.0.0.0 \
+              PORT=8000 \
+              HG_OPEN_BROWSER=0 \
+              HONGGUO_DATA_DIR=/data \
+              HONGGUO_DOWNLOAD_DIR=/downloads \
+              HONGGUO_DOWNLOAD_CONCURRENCY=2
+
+          EXPOSE 8000
+
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+            CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8000)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+          CMD ["node", "server/src/main.js"]
+          DOCKERFILE
+          echo "--- 生成的 Dockerfile.web ---"
+          cat Dockerfile.web
+
+      - name: 构建镜像
+        run: |
+          docker build \
+            -f Dockerfile.web \
+            --build-arg VERSION=${{ steps.meta.outputs.version }} \
+            -t ${{ steps.meta.outputs.tag }} \
+            .
+
+      - name: 冒烟测试 · 版本号
+        run: |
+          docker run --rm ${{ steps.meta.outputs.tag }} \
+            node server/src/main.js --version
+
+      - name: 冒烟测试 · 启动并探测 /health
+        run: |
+          docker run -d --name hgtest -p 8000:8000 ${{ steps.meta.outputs.tag }}
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health > /tmp/health.json 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          echo "--- /health 响应 ---"
+          cat /tmp/health.json 2>/dev/null || true
+          echo
+          if [ "$ok" != "1" ]; then
+            echo "健康检查未通过，容器日志如下："
+            docker logs hgtest || true
+            docker rm -f hgtest || true
+            exit 1
+          fi
+          docker rm -f hgtest
+
+      - name: 导出 tar 与 tar.gz（两种都给，兼容只认 .tar 的 NAS 界面）
+        run: |
+          docker save ${{ steps.meta.outputs.tag }} \
+            -o "${{ steps.meta.outputs.base }}.tar"
+          gzip -9 -k -f "${{ steps.meta.outputs.base }}.tar"
+          ls -lh ${{ steps.meta.outputs.base }}.tar*
+
+      - name: 回读校验 · 确认导出的包能重新导入
+        run: |
+          docker rmi ${{ steps.meta.outputs.tag }}
+          docker load -i "${{ steps.meta.outputs.base }}.tar"
+          docker images | grep hongguo-web
+
+      - name: 生成校验和与导入说明
+        run: |
+          sha256sum ${{ steps.meta.outputs.base }}.tar \
+                    ${{ steps.meta.outputs.base }}.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          cat > 导入说明.txt <<'EOF'
+          镜像名：${{ steps.meta.outputs.tag }}
+          架构：linux/amd64（仅 x86 机型可用）
+
+          一、导入 NAS
+          极空间 → Docker → 镜像 → 导入 / 本地导入
+          选 hongguo-web-*-amd64.tar 或 .tar.gz 均可。
+          若界面只认 .tar 而你手里是 .tar.gz，先解压：gunzip xxx.tar.gz
+
+          命令行方式：
+            docker load -i hongguo-web-*-amd64.tar.gz
+
+          二、确认镜像名
+            docker images | grep hongguo-web
+          应当看到 ${{ steps.meta.outputs.tag }}
+
+          三、启动
+          compose.web.yaml 里的 image: 必须与上面这个标签完全一致，
+          然后：
+            cp .env.web.example .env.web
+            vi .env.web      # 至少填 ADMIN_TOKEN 和 HONGGUO_DOWNLOADS
+            docker compose -f compose.web.yaml --env-file .env.web up -d
+
+          四、访问
+            http://NAS的IP:8000
+
+          五、校验完整性（可选）
+            sha256sum -c SHA256SUMS
+          EOF
+
+      - name: 上传镜像包
+        uses: actions/upload-artifact@v4
+        with:
+          name: hongguo-web-${{ steps.meta.outputs.version }}-amd64
+          path: |
+            ${{ steps.meta.outputs.base }}.tar
+            ${{ steps.meta.outputs.base }}.tar.gz
+            SHA256SUMS
+            导入说明.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 发布为 Release（公开直链，便于 NAS 直接拉取）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.meta.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "${{ steps.meta.outputs.base }}.tar" \
+              "${{ steps.meta.outputs.base }}.tar.gz" \
+              SHA256SUMS 导入说明.txt --clobber
+          else
+            gh release create "$TAG" \
+              "${{ steps.meta.outputs.base }}.tar" \
+              "${{ steps.meta.outputs.base }}.tar.gz" \
+              SHA256SUMS 导入说明.txt \
+              --title "hongguo-web ${{ steps.meta.outputs.version }} (amd64)" \
+              --notes "极空间 x86 NAS 可直接导入的镜像包。导入步骤见随附的 导入说明.txt。"
+          fi
