@@ -22,7 +22,7 @@ on:
       suffix:
         description: "镜像标签后缀（改动过源码就打新后缀，避免覆盖旧镜像）"
         required: false
-        default: "nas1"
+        default: "nas2"
   push:
     branches: [main]
     paths:
@@ -45,7 +45,7 @@ jobs:
         id: meta
         run: |
           VERSION="${{ inputs.version || '1.4.0' }}"
-          SUFFIX="${{ inputs.suffix || 'nas1' }}"
+          SUFFIX="${{ inputs.suffix || 'nas2' }}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "suffix=${SUFFIX}" >> "$GITHUB_OUTPUT"
           echo "tag=hongguo-web:${VERSION}-${SUFFIX}" >> "$GITHUB_OUTPUT"
@@ -825,10 +825,1160 @@ jobs:
             .dlm-tabs { margin-left: 0; }
           }
           DLM_CSS
+          cat > overlay/web/hg-skin.css <<'SKIN_CSS'
+          /* 红果短剧 · 侧栏版界面皮肤
+           *
+           * 目标排版（对齐官方网页版）：
+           *   左侧固定导航栏 + 顶部搜索条 + 「发现短剧」大标题与右侧操作区
+           *   + 分类/榜单两级文字标签 + 主题胶囊 + 排序状态行 + 7 列海报网格
+           *
+           * 与上游 styles.css 的关系：
+           *   本文件在 styles.css 之后加载，只覆盖「外壳 + 列表」相关规则；
+           *   播放器、弹层、密钥卡片等一律沿用上游样式，不动。
+           *   变量自带浅色/深色两套，主题切换按钮照常可用。
+           */
+
+          /* ---------- 调色板 ---------- */
+          :root {
+            --hg-bg: #ffffff;
+            --hg-bg-soft: #f7f8fa;
+            --hg-side: #fafbfc;
+            --hg-line: #eceef2;
+            --hg-line-2: #e5e6eb;
+            --hg-fg: #1d2129;
+            --hg-dim: #4e5969;
+            --hg-mute: #86909c;
+            --hg-brand: #ff3b4f;
+            --hg-brand-2: #ff6b3d;
+            --hg-brand-soft: #fff1f2;
+            --hg-hover: #f2f3f5;
+            --hg-shadow: 0 4px 16px rgba(20, 25, 45, .08);
+            --hg-side-w: 196px;
+          }
+
+          html[data-theme="dark"] {
+            --hg-bg: #0e0f13;
+            --hg-bg-soft: #13151b;
+            --hg-side: #12141a;
+            --hg-line: #252836;
+            --hg-line-2: #2c3040;
+            --hg-fg: #eef0f6;
+            --hg-dim: #a9afc2;
+            --hg-mute: #79809a;
+            --hg-brand-soft: rgba(255, 59, 79, .14);
+            --hg-hover: #1b1e28;
+            --hg-shadow: 0 6px 22px rgba(0, 0, 0, .4);
+          }
+
+          /* ---------- 外壳：侧栏 + 主区 ---------- */
+          body {
+            background: var(--hg-bg);
+            color: var(--hg-fg);
+          }
+
+          .hgs-app {
+            display: grid;
+            grid-template-columns: var(--hg-side-w) minmax(0, 1fr);
+            min-height: 100vh;
+          }
+
+          .hgs-main {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+            background: var(--hg-bg);
+          }
+
+          /* ---------- 侧栏 ---------- */
+          .hgs-side {
+            position: sticky;
+            top: 0;
+            height: 100vh;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            padding: 16px 10px 12px;
+            background: var(--hg-side);
+            border-right: 1px solid var(--hg-line);
+          }
+
+          /* 品牌区：复用上游 .brand 节点（已搬进侧栏），改成「图标 + 名称 + 副标题」 */
+          .hgs-side .brand {
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            padding: 2px 8px 14px;
+          }
+
+          /* 图标由 hg-skin.js 插入（内联 SVG，不依赖图标字体） */
+          .hgs-logo-ic {
+            flex: none;
+            display: grid;
+            place-items: center;
+            width: 30px;
+            height: 30px;
+            border-radius: 9px;
+            background: linear-gradient(135deg, var(--hg-brand), var(--hg-brand-2));
+            box-shadow: 0 2px 8px rgba(255, 59, 79, .35);
+          }
+
+          .hgs-logo-ic svg { display: block; }
+
+          .hgs-brand-txt { min-width: 0; }
+
+          .hgs-side .brand .logo {
+            display: block;
+            font-size: 15px;
+            font-weight: 700;
+            letter-spacing: .3px;
+            background: none;
+            -webkit-background-clip: border-box;
+            background-clip: border-box;
+            color: var(--hg-fg);
+            line-height: 1.25;
+          }
+
+          .hgs-side .brand .sub {
+            display: block;
+            margin-top: 1px;
+            font-size: 11px;
+            color: var(--hg-mute);
+            line-height: 1.25;
+          }
+
+          .hgs-side-label {
+            padding: 10px 10px 6px;
+            font-size: 12px;
+            color: var(--hg-mute);
+          }
+
+          /* 导航项：上游 #tabs 整体搬进侧栏，.tab 变成整行按钮 */
+          .hgs-side .tabs {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            /* 上游 .tabs 是横向布局下的 flex:1，搬到纵向侧栏后会把导航撑高、把后面的分组挤到底部 */
+            flex: none;
+            overflow: visible;
+          }
+
+          .hgs-side .tab,
+          .hgs-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            width: 100%;
+            padding: 9px 10px;
+            border: 0;
+            border-radius: 8px;
+            background: transparent;
+            color: var(--hg-dim);
+            font: inherit;
+            font-size: 14px;
+            text-align: left;
+            white-space: nowrap;
+            cursor: pointer;
+            transition: background .14s, color .14s;
+          }
+
+          .hgs-side .tab:hover,
+          .hgs-item:hover { background: var(--hg-hover); color: var(--hg-fg); }
+
+          .hgs-side .tab.active,
+          .hgs-item.on {
+            background: var(--hg-brand-soft);
+            color: var(--hg-brand);
+            font-weight: 600;
+          }
+
+          /* 导航图标：由 hg-skin.js 通过 data-ic 传入 emoji，不引入图标字体 */
+          .hgs-side .tab::before,
+          .hgs-item::before {
+            content: attr(data-ic);
+            flex: none;
+            width: 18px;
+            font-size: 14px;
+            line-height: 1;
+            text-align: center;
+            opacity: .9;
+          }
+
+          .hgs-side-foot {
+            margin-top: auto;
+            padding-top: 10px;
+            border-top: 1px solid var(--hg-line);
+          }
+
+          /* ---------- 顶栏 ---------- */
+          .hgs-main .topbar {
+            position: sticky;
+            top: 0;
+            z-index: 30;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 24px;
+            background: var(--hg-bg);
+            border-bottom: 1px solid var(--hg-line);
+            backdrop-filter: none;
+          }
+
+          .hgs-main .topbar-right {
+            flex: 1;
+            min-width: 0;
+            gap: 10px;
+          }
+
+          .hgs-main .search-box {
+            flex: 1;
+            max-width: none;
+            padding: 0 0 0 4px;
+            border: 1px solid var(--hg-line-2);
+            background: var(--hg-bg-soft);
+          }
+
+          .hgs-main .search-box:focus-within { border-color: var(--hg-brand); }
+
+          .hgs-main #search {
+            width: auto;
+            flex: 1 1 auto;
+            padding: 8px 12px;
+            font-size: 14px;
+            color: var(--hg-fg);
+          }
+
+          .hgs-main #search:focus { width: auto; }
+
+          .hgs-main .search-btn {
+            padding: 7px 18px;
+            border-radius: 8px;
+            background: var(--hg-brand);
+            font-size: 13px;
+          }
+
+          .hgs-main .search-btn:hover { filter: brightness(1.06); }
+
+          .hgs-main .icon-btn {
+            width: 34px;
+            height: 34px;
+            border: 1px solid var(--hg-line-2);
+            border-radius: 8px;
+            background: var(--hg-bg);
+            color: var(--hg-dim);
+          }
+
+          .hgs-main .icon-btn:hover { border-color: var(--hg-brand); color: var(--hg-brand); }
+
+          /* ---------- 页头：大标题 + 右侧操作区 ---------- */
+          .hgs-head {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 16px;
+            flex-wrap: wrap;
+            padding: 22px 24px 6px;
+          }
+
+          .hgs-head h1 {
+            margin: 0;
+            font-size: 26px;
+            font-weight: 700;
+            letter-spacing: .5px;
+            color: var(--hg-fg);
+          }
+
+          .hgs-head p {
+            margin: 6px 0 0;
+            font-size: 13px;
+            color: var(--hg-mute);
+          }
+
+          .hgs-ops {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+          }
+
+          .hgs-field {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 13px;
+            color: var(--hg-mute);
+          }
+
+          .hgs-select {
+            height: 32px;
+            padding: 0 10px;
+            border: 1px solid var(--hg-line-2);
+            border-radius: 8px;
+            background: var(--hg-bg);
+            color: var(--hg-fg);
+            font: inherit;
+            font-size: 13px;
+            outline: none;
+            cursor: pointer;
+          }
+
+          .hgs-select:focus { border-color: var(--hg-brand); }
+
+          .hgs-btn {
+            height: 32px;
+            padding: 0 13px;
+            border: 1px solid var(--hg-line-2);
+            border-radius: 8px;
+            background: var(--hg-bg);
+            color: var(--hg-dim);
+            font: inherit;
+            font-size: 13px;
+            white-space: nowrap;
+            cursor: pointer;
+            transition: .14s;
+          }
+
+          .hgs-btn:hover { border-color: var(--hg-brand); color: var(--hg-brand); }
+
+          .hgs-btn.primary {
+            border-color: var(--hg-brand);
+            background: var(--hg-brand);
+            color: #fff;
+            font-weight: 600;
+          }
+
+          .hgs-btn.primary:hover { filter: brightness(1.06); color: #fff; }
+
+          .hgs-count {
+            font-size: 13px;
+            color: var(--hg-mute);
+            white-space: nowrap;
+          }
+
+          .hgs-count b { color: var(--hg-fg); font-weight: 600; }
+
+          /* ---------- 主体 ---------- */
+          .hgs-main .view {
+            flex: 1;
+            max-width: none;
+            margin: 0;
+            padding: 6px 24px 32px;
+          }
+
+          /* 发现页：两行文字标签 + 胶囊 + 排序行 */
+          .hgs-disc { display: block; }
+
+          .hgs-row {
+            display: flex;
+            align-items: center;
+            gap: 22px;
+            flex-wrap: wrap;
+            padding: 10px 0 2px;
+          }
+
+          .hgs-row .hgs-lab {
+            font-size: 13px;
+            color: var(--hg-mute);
+          }
+
+          .hgs-tabs { gap: 26px; }
+
+          .hgs-tab {
+            position: relative;
+            padding: 6px 0;
+            border: 0;
+            background: transparent;
+            color: var(--hg-dim);
+            font: inherit;
+            font-size: 15px;
+            cursor: pointer;
+            white-space: nowrap;
+            transition: color .14s;
+          }
+
+          .hgs-tab:hover { color: var(--hg-fg); }
+
+          .hgs-tab.on {
+            color: var(--hg-fg);
+            font-weight: 700;
+          }
+
+          .hgs-tab.on::after {
+            content: "";
+            position: absolute;
+            left: 0;
+            right: 0;
+            bottom: -1px;
+            height: 2px;
+            border-radius: 2px;
+            background: var(--hg-brand);
+          }
+
+          /* 榜单行：第二级文字标签，选中项标红 */
+          .hgs-boards .hgs-tab { font-size: 14px; }
+          .hgs-boards .hgs-tab.on { color: var(--hg-brand); font-weight: 600; }
+          .hgs-boards .hgs-tab.on::after { display: none; }
+
+          /* 主题胶囊 */
+          .hgs-chips { gap: 18px; }
+
+          .hgs-chip {
+            padding: 4px 0;
+            border: 0;
+            background: transparent;
+            color: var(--hg-dim);
+            font: inherit;
+            font-size: 14px;
+            cursor: pointer;
+            white-space: nowrap;
+            transition: color .14s;
+          }
+
+          .hgs-chip:hover { color: var(--hg-fg); }
+
+          .hgs-chip.on { color: var(--hg-brand); font-weight: 600; }
+
+          .hgs-sortrow { gap: 10px; }
+
+          .hgs-hint { font-size: 12px; color: var(--hg-mute); }
+
+          /* 「隐藏条件」生效时收起条件区 */
+          .hgs-disc.cond-off .hgs-row,
+          .hgs-disc.cond-off .hgs-sortrow { display: none; }
+
+          /* ---------- 网格与卡片 ---------- */
+          .hgs-main .grid,
+          .hgs-disc .grid {
+            display: grid;
+            grid-template-columns: repeat(7, minmax(0, 1fr));
+            gap: 22px 16px;
+            margin-top: 12px;
+          }
+
+          @media (max-width: 1500px) {
+            .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+          }
+          @media (max-width: 1240px) {
+            .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+          }
+          @media (max-width: 980px) {
+            .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+          }
+          @media (max-width: 720px) {
+            .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 12px; }
+          }
+          @media (max-width: 480px) {
+            .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+          }
+
+          .hgs-main .card { cursor: pointer; }
+
+          .hgs-main .card .poster {
+            aspect-ratio: 3 / 4;
+            border-radius: 10px;
+            background: var(--hg-bg-soft);
+            box-shadow: none;
+            border: 1px solid var(--hg-line);
+          }
+
+          .hgs-main .card:hover .poster { box-shadow: var(--hg-shadow); }
+
+          /* 集数胶囊：居中贴底 */
+          .hgs-main .card .eps {
+            left: 50%;
+            right: auto;
+            bottom: 8px;
+            transform: translateX(-50%);
+            padding: 2px 9px;
+            border-radius: 6px;
+            background: rgba(0, 0, 0, .62);
+            font-size: 11px;
+            white-space: nowrap;
+          }
+
+          /* 完结状态行（上游给了才显示） */
+          .hgs-main .card .status {
+            margin-top: 2px;
+            font-size: 12px;
+            color: var(--hg-mute);
+          }
+
+          /* 「看到第 N 集」挪到右上角：集数胶囊现在居中贴底，放左下会撞 */
+          .hgs-main .card .seen {
+            top: 7px;
+            right: 7px;
+            left: auto;
+            bottom: auto;
+            max-width: calc(100% - 14px);
+          }
+
+          .hgs-main .card .title {
+            margin: 9px 0 2px;
+            font-size: 14px;
+            font-weight: 600;
+            line-height: 1.4;
+            color: var(--hg-fg);
+          }
+
+          .hgs-main .card .tags {
+            font-size: 12px;
+            color: var(--hg-mute);
+          }
+
+          /* 「加载更多」卡片沿用上游结构，只做配色跟随 */
+          .hgs-main .more-card .poster {
+            border: 1px dashed var(--hg-line-2);
+            background: var(--hg-bg-soft);
+          }
+
+          /* ---------- 其它标签页（榜单 / 最新 / 筛选 / 搜索） ---------- */
+          .hgs-main .section-head {
+            margin: 14px 0 10px;
+            gap: 14px;
+          }
+
+          .hgs-main .section-head h2 {
+            font-size: 18px;
+            font-weight: 700;
+            color: var(--hg-fg);
+          }
+
+          .hgs-main .chips { gap: 18px; }
+
+          .hgs-main .chip {
+            padding: 4px 0;
+            border: 0;
+            border-radius: 0;
+            background: transparent;
+            color: var(--hg-dim);
+            font-size: 14px;
+          }
+
+          .hgs-main .chip:hover { color: var(--hg-fg); }
+
+          .hgs-main .chip.on {
+            background: transparent;
+            color: var(--hg-brand);
+            font-weight: 600;
+          }
+
+          /* 筛选页的「应用筛选」按钮保持按钮形态 */
+          .hgs-main .btn {
+            border-radius: 8px;
+            border-color: var(--hg-line-2);
+            background: var(--hg-bg);
+            color: var(--hg-dim);
+          }
+
+          .hgs-main .btn.primary {
+            border-color: var(--hg-brand);
+            background: var(--hg-brand);
+            color: #fff;
+          }
+
+          .hgs-main .loading,
+          .hgs-main .empty { color: var(--hg-mute); }
+
+          /* ---------- 状态栏 ---------- */
+          .hgs-main .statusbar {
+            background: var(--hg-bg);
+            border-top: 1px solid var(--hg-line);
+            color: var(--hg-mute);
+            backdrop-filter: none;
+          }
+
+          /* ---------- 窄屏：侧栏改为顶部横向滚动条 ---------- */
+          @media (max-width: 860px) {
+            .hgs-app { grid-template-columns: minmax(0, 1fr); }
+
+            .hgs-side {
+              position: static;
+              height: auto;
+              flex-direction: row;
+              align-items: center;
+              gap: 8px;
+              overflow-x: auto;
+              padding: 10px 12px;
+              border-right: 0;
+              border-bottom: 1px solid var(--hg-line);
+            }
+
+            .hgs-side .brand { padding: 0 8px 0 0; flex: none; }
+            .hgs-side .brand .sub { display: none; }
+            .hgs-side-label { display: none; }
+
+            .hgs-side .tabs { flex-direction: row; gap: 4px; }
+
+            .hgs-side .tab,
+            .hgs-item { width: auto; padding: 7px 10px; }
+
+            .hgs-side .tab::before,
+            .hgs-item::before { display: none; }
+
+            .hgs-side-foot { margin: 0; padding: 0; border: 0; }
+
+            .hgs-head { padding: 16px 14px 4px; }
+            .hgs-head h1 { font-size: 22px; }
+            .hgs-main .topbar { padding: 10px 14px; }
+            .hgs-main .view { padding: 4px 14px 24px; }
+          }
+          SKIN_CSS
+          cat > overlay/web/hg-skin.js <<'SKIN_JS'
+          /* 侧栏版界面皮肤（发现短剧页 + 左侧导航）
+           *
+           * 与 app.js 的关系：
+           *   app.js 是闭包，内部函数拿不到。这里不重写任何业务逻辑，
+           *   只做两件事：
+           *     1) 重组 DOM：把顶栏里的品牌与标签搬进左侧导航栏，主区变成「顶栏 + 页头 + 视图」；
+           *     2) 渲染「发现短剧」页：数据仍走 app.js 暴露的 __hg 桥（同一个 api / 分页 / 卡片模板），
+           *        因此播放、下载、历史、收藏、密钥等行为与上游完全一致。
+           *
+           * 依赖：patch.js 已把 app.js 的 home 分支改为调用 window.__hgSkin.renderHome()，
+           *       并在 app.js 末尾暴露 window.__hg。
+           */
+          (function () {
+            'use strict';
+
+            var bridge = null;          // window.__hg
+            var headEl = null;          // 页头容器
+            var titleEl = null;
+            var subEl = null;
+            var opsEl = null;
+            var countEl = null;
+            var built = false;
+
+            /* 侧栏文案：与官方网页版一致的分组 */
+            var TAB_LABEL = {
+              home: '发现短剧',
+              rank: '热播排行',
+              latest: '最新上架',
+              browse: '筛选浏览',
+            };
+
+            /* 侧栏图标：走 data-ic，由 CSS ::before 渲染，不引入图标字体 */
+            var TAB_ICON = {
+              home: '🎬',
+              rank: '🔥',
+              latest: '🆕',
+              browse: '🧭',
+            };
+
+            var PAGE = {
+              home: ['发现短剧', '找一部想看的，让故事发生。'],
+              rank: ['热播排行', '按热度看当下最火的作品。'],
+              latest: ['最新上架', '今天刚上新的短剧都在这里。'],
+              browse: ['筛选浏览', '按题材、设定、背景与时间自由组合。'],
+              search: ['搜索结果', '按剧名匹配到的全部作品。'],
+            };
+
+            /* 体裁：上游 /browse 的 genre 取值 ↔ 筛选面板里的显示名 */
+            var GENRES = [
+              { id: 'short_play', name: '真人剧' },
+              { id: 'comic_series', name: '漫剧' },
+              { id: 'ai_series', name: 'AI剧' },
+            ];
+
+            /* 兜底：/filters 拿不到时用内置值（名称可被后端 FILTER_* 映射表识别） */
+            var SORTS = [
+              { id: 'hot_score', name: '最高热度' },
+              { id: 'online_time', name: '最新上架' },
+              { id: 'hot_collect', name: '最高收藏' },
+            ];
+            var DAYS = [
+              { id: 'days_7', name: '7天内上新' },
+              { id: 'days_14', name: '14天内上新' },
+              { id: 'days_30', name: '30天内上新' },
+              { id: 'days_90', name: '90天内上新' },
+            ];
+            var STATUS = ['', '已完结', '连载中'];
+
+            /* 发现页当前条件。
+             * 主题 / 榜单 / 上架时间一律存 /filters 给的 selector_item_id：
+             * 实测传中文名（除排序与状态外）上游不认，会返回 0 条。 */
+            var S = {
+              genre: 'short_play',
+              sort: 'hot_score',
+              theme: '',           // 单选 id；上游多主题是「与」关系，多选必然 0 条
+              status: '',
+              days: '',
+              condOff: false,
+              seq: 0,
+            };
+
+            /* ---------- 小工具 ---------- */
+
+            function $(id) { return document.getElementById(id); }
+
+            function esc(v) {
+              return String(v === null || v === undefined ? '' : v)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+            }
+
+            function el(tag, cls, text) {
+              var e = document.createElement(tag);
+              if (cls) e.className = cls;
+              if (text !== undefined && text !== null) e.textContent = text;
+              return e;
+            }
+
+            /* ---------- 骨架：侧栏 + 主区 + 页头 ---------- */
+
+            function build() {
+              if (built) return;
+              var topbar = document.querySelector('body > header.topbar');
+              var view = $('view');
+              var statusbar = document.querySelector('body > footer.statusbar');
+              if (!topbar || !view) return;
+
+              var brand = topbar.querySelector('.brand');
+              var tabs = $('tabs');
+
+              var app = el('div', 'hgs-app');
+              var side = el('aside', 'hgs-side');
+              var main = el('div', 'hgs-main');
+
+              /* 侧栏：品牌 → 分组标题 → 导航 → 底部设置 */
+              if (brand) {
+                // 上游 .brand 是「红果 + 短剧 · 网页版」两个 span；这里换成「图标 + 名称 + 副标题」
+                // 图标用内联 SVG（播放三角），不能用 ::before/::after 画——伪元素是兄弟节点，定位会跑偏
+                brand.innerHTML = '';
+                var ic = el('span', 'hgs-logo-ic');
+                ic.setAttribute('aria-hidden', 'true');
+                ic.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16">'
+                  + '<path d="M8 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 8 5.2z" fill="#fff"/>'
+                  + '</svg>';
+                var txt = el('span', 'hgs-brand-txt');
+                txt.appendChild(el('span', 'logo', '红果短剧'));
+                txt.appendChild(el('span', 'sub', '看一眼，就喜欢的作品'));
+                brand.appendChild(ic);
+                brand.appendChild(txt);
+                side.appendChild(brand);
+              }
+              side.appendChild(el('div', 'hgs-side-label', '内容'));
+              if (tabs) {
+                // 上游 4 个 .tab 直接搬进来，app.js 的点击委托照常生效
+                Array.prototype.forEach.call(tabs.querySelectorAll('.tab'), function (b) {
+                  var t = b.dataset.tab;
+                  if (TAB_LABEL[t]) b.textContent = TAB_LABEL[t];
+                  if (TAB_ICON[t]) b.setAttribute('data-ic', TAB_ICON[t]);
+                });
+                side.appendChild(tabs);
+              }
+
+              side.appendChild(el('div', 'hgs-side-label', '我的'));
+              var mine = [
+                ['🔍', '搜索与下载', function () { focusSearch(); }],
+                ['💾', '我的缓存', function () { clickIf('dlMgrBtn') || clickIf('dlBtn'); }],
+                ['🕘', '观看记录', function () { clickIf('histBtn'); }],
+                ['⭐', '收藏与入库', function () { clickIf('favBtn'); }],
+                ['⬇️', '下载任务', function () { clickIf('dlBtn'); }],
+                ['🔑', '红果账号', function () { clickIf('keyBtn'); }],
+              ];
+              mine.forEach(function (triple) {
+                var b = el('button', 'hgs-item', triple[1]);
+                b.type = 'button';
+                b.setAttribute('data-ic', triple[0]);
+                b.addEventListener('click', triple[2]);
+                side.appendChild(b);
+              });
+
+              var foot = el('div', 'hgs-side-foot');
+              var setBtn = el('button', 'hgs-item', '设置');
+              setBtn.type = 'button';
+              setBtn.setAttribute('data-ic', '⚙️');
+              setBtn.addEventListener('click', function () { clickIf('themeBtn'); });
+              foot.appendChild(setBtn);
+              side.appendChild(foot);
+
+              /* 主区：顶栏 → 页头 → 视图 → 状态栏 */
+              headEl = el('section', 'hgs-head');
+              var left = el('div', 'hgs-head-left');
+              titleEl = el('h1', null, PAGE.home[0]);
+              subEl = el('p', null, PAGE.home[1]);
+              left.appendChild(titleEl);
+              left.appendChild(subEl);
+              opsEl = el('div', 'hgs-ops');
+              headEl.appendChild(left);
+              headEl.appendChild(opsEl);
+
+              main.appendChild(topbar);
+              main.appendChild(headEl);
+              main.appendChild(view);
+              if (statusbar) main.appendChild(statusbar);
+
+              app.appendChild(side);
+              app.appendChild(main);
+              // 注意：上面 main.appendChild(topbar) 已经把 topbar 移出 body，
+              // 这里不能再拿 topbar 当参照节点（insertBefore 会抛 NotFoundError，外壳就插不进去了）。
+              document.body.insertBefore(app, document.body.firstChild);
+
+              /* 搜索结果页没有 .tab 高亮，靠视图变化补标题 */
+              watchView(view);
+
+              built = true;
+            }
+
+            function clickIf(id) {
+              var b = $(id);
+              if (!b) return false;
+              b.click();
+              return true;
+            }
+
+            function focusSearch() {
+              var s = $('search');
+              if (!s) return;
+              s.focus();
+              s.select();
+            }
+
+            /* ---------- 页头 ---------- */
+
+            function setPage(key) {
+              var p = PAGE[key] || PAGE.home;
+              if (titleEl) titleEl.textContent = p[0];
+              if (subEl) subEl.textContent = p[1];
+            }
+
+            function setCount(n) {
+              if (!countEl) return;
+              countEl.innerHTML = '共 <b>' + esc(n) + '</b> 部';
+            }
+
+            /** 非发现页：页头只留标题与计数 */
+            function renderPlainOps() {
+              if (!opsEl) return;
+              opsEl.innerHTML = '';
+              countEl = el('span', 'hgs-count');
+              opsEl.appendChild(countEl);
+              syncCount();
+            }
+
+            function syncCount() {
+              var n = bridge && bridge.state ? (bridge.state.items || []).length : 0;
+              setCount(n);
+            }
+
+            /** 发现页：右侧操作区（来源 / 分类 / 搜索 / 隐藏条件 / 下载面板 / 计数） */
+            function renderHomeOps() {
+              if (!opsEl) return;
+              opsEl.innerHTML = '';
+
+              var src = el('label', 'hgs-field', '来源');
+              var srcSel = el('select', 'hgs-select');
+              var o1 = el('option', null, '红果');
+              o1.value = 'hongguo';
+              srcSel.appendChild(o1);
+              srcSel.disabled = true;   // 目前只有红果一个来源，留着占位以对齐排版
+              src.appendChild(srcSel);
+              opsEl.appendChild(src);
+
+              var cat = el('label', 'hgs-field', '分类');
+              var catSel = el('select', 'hgs-select');
+              catSel.id = 'hgsGenreSel';
+              GENRES.forEach(function (g) {
+                var o = el('option', null, g.name);
+                o.value = g.id;
+                catSel.appendChild(o);
+              });
+              catSel.value = S.genre;
+              catSel.addEventListener('change', function () {
+                S.genre = catSel.value;
+                S.theme = '';
+                renderHome();
+              });
+              cat.appendChild(catSel);
+              opsEl.appendChild(cat);
+
+              var sBtn = el('button', 'hgs-btn primary', '搜索短剧');
+              sBtn.type = 'button';
+              sBtn.addEventListener('click', function () {
+                var s = $('search');
+                if (s && s.value.trim()) clickIf('searchBtn');
+                else focusSearch();
+              });
+              opsEl.appendChild(sBtn);
+
+              var hideBtn = el('button', 'hgs-btn', S.condOff ? '显示条件' : '隐藏条件');
+              hideBtn.type = 'button';
+              hideBtn.addEventListener('click', function () {
+                S.condOff = !S.condOff;
+                hideBtn.textContent = S.condOff ? '显示条件' : '隐藏条件';
+                var d = $('hgsDisc');
+                if (d) d.classList.toggle('cond-off', S.condOff);
+              });
+              opsEl.appendChild(hideBtn);
+
+              var dlBtn = el('button', 'hgs-btn', '打开下载面板');
+              dlBtn.type = 'button';
+              dlBtn.addEventListener('click', function () { clickIf('dlMgrBtn') || clickIf('dlBtn'); });
+              opsEl.appendChild(dlBtn);
+
+              countEl = el('span', 'hgs-count');
+              opsEl.appendChild(countEl);
+            }
+
+            /* ---------- 发现短剧页 ---------- */
+
+            function skeleton() {
+              return ''
+                + '<div class="hgs-disc' + (S.condOff ? ' cond-off' : '') + '" id="hgsDisc">'
+                + '<div class="hgs-row hgs-tabs" id="hgsGenres"></div>'
+                + '<div class="hgs-row hgs-tabs hgs-boards" id="hgsSorts"></div>'
+                + '<div class="hgs-row hgs-chips" id="hgsThemes"></div>'
+                + '<div class="hgs-row hgs-sortrow">'
+                + '<span class="hgs-lab">完结状态</span>'
+                + '<select class="hgs-select" id="hgsStatus"></select>'
+                + '<span class="hgs-lab">上架时间</span>'
+                + '<select class="hgs-select" id="hgsDays"></select>'
+                + '<span class="hgs-hint" id="hgsHint"></span>'
+                + '</div>'
+                + '<div class="grid" id="grid"></div>'
+                + '</div>';
+            }
+
+            function renderGenres() {
+              var box = $('hgsGenres');
+              if (!box) return;
+              box.innerHTML = '<span class="hgs-lab">分类</span>';
+              GENRES.forEach(function (g) {
+                var b = el('button', 'hgs-tab' + (g.id === S.genre ? ' on' : ''), g.name);
+                b.type = 'button';
+                b.addEventListener('click', function () {
+                  if (S.genre === g.id) return;
+                  S.genre = g.id;
+                  S.theme = '';
+                  renderHome();
+                });
+                box.appendChild(b);
+              });
+              var sel = $('hgsGenreSel');
+              if (sel) sel.value = S.genre;
+            }
+
+            function renderSorts(items) {
+              var box = $('hgsSorts');
+              if (!box) return;
+              box.innerHTML = '<span class="hgs-lab">榜单</span>';
+              items.forEach(function (it) {
+                var id = String(it.id || '');
+                var name = String(it.name || '');
+                if (!name) return;
+                var b = el('button', 'hgs-tab' + (id === S.sort ? ' on' : ''), name);
+                b.type = 'button';
+                b.addEventListener('click', function () {
+                  if (S.sort === id) return;
+                  S.sort = id;
+                  renderSorts(items);
+                  query();
+                });
+                box.appendChild(b);
+              });
+            }
+
+            function renderThemes(items) {
+              var box = $('hgsThemes');
+              if (!box) return;
+              box.innerHTML = '';
+              var all = el('button', 'hgs-chip' + (S.theme === '' ? ' on' : ''), '全部');
+              all.type = 'button';
+              all.addEventListener('click', function () {
+                if (S.theme === '') return;
+                S.theme = '';
+                renderThemes(items);
+                query();
+              });
+              box.appendChild(all);
+              items.forEach(function (it) {
+                var id = String(it.id || '');
+                var name = String(it.name || '');
+                if (!name) return;
+                var b = el('button', 'hgs-chip' + (id === S.theme ? ' on' : ''), name);
+                b.type = 'button';
+                b.addEventListener('click', function () {
+                  S.theme = (S.theme === id) ? '' : id;   // 再点一次取消，等同「全部」
+                  renderThemes(items);
+                  query();
+                });
+                box.appendChild(b);
+              });
+            }
+
+            function renderSelects(dayItems) {
+              var st = $('hgsStatus');
+              if (st) {
+                st.innerHTML = '';
+                STATUS.forEach(function (v) {
+                  var o = el('option', null, v === '' ? '全部' : v);
+                  o.value = v;
+                  st.appendChild(o);
+                });
+                st.value = S.status;
+                st.onchange = function () { S.status = st.value; query(); };
+              }
+              var dy = $('hgsDays');
+              if (dy) {
+                dy.innerHTML = '';
+                var o0 = el('option', null, '全部');
+                o0.value = '';
+                dy.appendChild(o0);
+                dayItems.forEach(function (it) {
+                  var o = el('option', null, String(it.name || ''));
+                  o.value = String(it.id || '');
+                  dy.appendChild(o);
+                });
+                dy.value = S.days;
+                dy.onchange = function () { S.days = dy.value; query(); };
+              }
+              var hint = $('hgsHint');
+              if (hint) hint.textContent = '点击分类、榜单或主题即时筛选；主题再点一次取消，条件随时可改。';
+            }
+
+            function buildQuery(off) {
+              var p = new URLSearchParams({ genre: S.genre, sort: S.sort, limit: '60' });
+              if (S.theme) p.set('theme', S.theme);
+              if (S.status) p.set('status', S.status);
+              if (S.days) p.set('days', S.days);
+              if (off > 0) {
+                p.set('offset', String(off));
+                p.set('seen', bridge.seenParam());
+              }
+              return p.toString();
+            }
+
+            async function query() {
+              var grid = $('grid');
+              if (!grid) return;
+              var my = ++S.seq;
+              grid.innerHTML = '<div class="loading">加载中…</div>';
+              bridge.setStatus('发现页请求中…');
+              try {
+                var j = await bridge.api('/browse?' + buildQuery(0));
+                if (my !== S.seq) return;   // 已有更新的请求在飞，丢弃本次
+                var items = j.items || [];
+                bridge.state.items = items;
+                if (!items.length) {
+                  grid.innerHTML = '<div class="empty">当前条件下没有作品，换个分类或主题试试。</div>';
+                  bridge.setStatus('发现页 · 0 部', 'ok');
+                  setCount(0);
+                  return;
+                }
+                grid.innerHTML = items.map(bridge.cardTemplate).join('');
+                bridge.bindCards();
+                bridge.setStatus('发现页 · ' + items.length + ' 部', 'ok');
+                setCount(items.length);
+                bridge.resetPaging(items, function () {
+                  return bridge.fetchPageInto('grid', function () {
+                    return {
+                      url: '/browse?' + buildQuery(bridge.inf.offset),
+                      pick: function (r) { return r.items; },
+                      offsetOf: function (r) { return r.next_offset; },
+                    };
+                  }).then(function () { syncCount(); });
+                });
+              } catch (e) {
+                if (my !== S.seq) return;
+                grid.innerHTML = '<div class="empty"><span class="big">⚠️</span><div>'
+                  + esc((e && e.message) || String(e)) + '</div></div>';
+                bridge.setStatus('出错：' + ((e && e.message) || e), 'err');
+              }
+            }
+
+            /** 拉筛选面板：分类 / 榜单 / 主题 / 上架时间全部来自上游真实接口 */
+            async function loadFilters() {
+              var rows = [];
+              try {
+                var j = await bridge.api('/filters?genre=' + encodeURIComponent(S.genre));
+                rows = j.rows || [];
+              } catch (e) { /* 拿不到就退回内置常量 */ }
+
+              function pick(type) {
+                var out = [];
+                rows.forEach(function (r) {
+                  if (r.type !== type) return;
+                  (r.items || []).forEach(function (it) {
+                    if (it && it.name && it.id) out.push({ id: String(it.id), name: String(it.name) });
+                  });
+                });
+                return out;
+              }
+
+              var themes = pick('category_dim_theme');
+              var sorts = pick('sort');
+              var days = pick('online_time');
+
+              // 换体裁后旧条件可能不再存在，统一回落到合法值
+              if (!sorts.length) sorts = SORTS;
+              if (!days.length) days = DAYS;
+              if (!sorts.some(function (s) { return s.id === S.sort; })) S.sort = sorts[0].id;
+              if (!themes.some(function (t) { return t.id === S.theme; })) S.theme = '';
+              if (!days.some(function (d) { return d.id === S.days; })) S.days = '';
+
+              renderGenres();
+              renderSorts(sorts);
+              renderThemes(themes);
+              renderSelects(days);
+            }
+
+            async function renderHome() {
+              bridge = window.__hg;
+              if (!bridge) return;
+              build();
+              setPage('home');
+              renderHomeOps();
+              var view = $('view');
+              if (!view) return;
+              view.innerHTML = skeleton();
+              await loadFilters();
+              await query();
+            }
+
+            /* ---------- 其它页：跟随 app.js 的渲染，只同步页头 ---------- */
+
+            function onTab(tab) {
+              setPage(tab);
+              if (tab === 'home') return;   // home 由 renderHome 自己处理
+              renderPlainOps();
+            }
+
+            /** 视图被 app.js 重绘（搜索 / 翻页 / 错误页）后同步标题与计数 */
+            function watchView(view) {
+              var mo = new MutationObserver(function () {
+                var h2 = view.querySelector('.section-head h2');
+                if (h2) {
+                  var t = h2.textContent || '';
+                  if (t.indexOf('搜索') === 0) {
+                    setPage('search');
+                    // 搜索页不是 tab，onTab 不会触发，这里把发现页的操作区换成只读计数
+                    renderPlainOps();
+                  }
+                }
+                syncCount();
+              });
+              mo.observe(view, { childList: true, subtree: true });
+            }
+
+            /* ---------- 对外接口（供 patch 后的 app.js 调用） ---------- */
+
+            window.__hgSkin = {
+              ready: true,
+              renderHome: renderHome,
+              onTab: onTab,
+            };
+
+            if (document.readyState === 'loading') {
+              document.addEventListener('DOMContentLoaded', build);
+            } else {
+              build();
+            }
+          })();
+          SKIN_JS
           cat > overlay/patch.js <<'PATCH_JS'
           'use strict';
           /**
-           * 把「下载管理 + nfo」打进上游源码。
+           * 把「下载管理 + nfo + 侧栏版界面皮肤」打进上游源码。
            *
            * 用法：node patch.js <上游源码根目录>
            *
@@ -892,6 +2042,8 @@ jobs:
           add('server/src/service/nfo.js', 'server/src/service/nfo.js');
           add('web/dl-manager.js', 'web/dl-manager.js');
           add('web/dl-manager.css', 'web/dl-manager.css');
+          add('web/hg-skin.css', 'web/hg-skin.css');
+          add('web/hg-skin.js', 'web/hg-skin.js');
 
           /* ───────────── 2. download.js ───────────── */
           const DL = 'server/src/service/download.js';
@@ -1219,10 +2371,110 @@ jobs:
             '<link rel="stylesheet" href="styles.css">\n<link rel="stylesheet" href="dl-manager.css">',
             '引入 dl-manager.css');
 
+          // 皮肤样式必须排在最后：它要覆盖上游 styles.css 的外壳与列表规则
+          patch('web/index.html',
+            '<link rel="stylesheet" href="dl-manager.css">',
+            '<link rel="stylesheet" href="dl-manager.css">\n<link rel="stylesheet" href="hg-skin.css">',
+            '引入 hg-skin.css');
+
+          // hg-skin.js 必须排在 app.js 之前：app.js 的 boot() 一启动就可能调 __hgSkin.renderHome()，
+          // 放在后面会撞上「皮肤还没加载」的竞态。皮肤自身在 DOMContentLoaded 才动 DOM，安全。
+          patch('web/index.html',
+            '<script src="app.js"></script>',
+            '<script src="hg-skin.js"></script>\n<script src="app.js"></script>',
+            '在 app.js 之前引入 hg-skin.js');
+
           patch('web/index.html',
             '<script src="app.js"></script>',
             '<script src="app.js"></script>\n<script src="dl-manager.js"></script>',
             '引入 dl-manager.js');
+
+          /* ───────────── 5. app.js（侧栏版皮肤） ───────────── */
+          const APP = 'web/app.js';
+
+          // 5.1 播放量格式化（卡片第二行用）
+          patch(APP,
+            '  function cardTemplate(item) {',
+            '  /** 播放量格式化：12345 → 1.2万，123456789 → 1.2亿 */\n'
+            + '  function fmtCount(n) {\n'
+            + '    const v = Number(n) || 0;\n'
+            + "    if (v >= 100000000) return (v / 100000000).toFixed(1).replace(/\\.0$/, '') + '亿';\n"
+            + "    if (v >= 10000) return (v / 10000).toFixed(1).replace(/\\.0$/, '') + '万';\n"
+            + '    return String(v);\n'
+            + '  }\n\n'
+            + '  function cardTemplate(item) {',
+            '新增 fmtCount');
+
+          // 5.2 集数胶囊改成「全N集」（对齐官方排版）
+          patch(APP,
+            "    const eps = item.episode_cnt ? `<span class=\"eps\">${item.episode_cnt}集</span>` : '';",
+            "    const eps = item.episode_cnt ? `<span class=\"eps\">全${item.episode_cnt}集</span>` : '';",
+            '集数胶囊改「全N集」');
+
+          // 5.3 卡片第二行 / 第三行的数据来源
+          patch(APP,
+            "    const tags = (item.tags || []).slice(1, 3).join(' · ');",
+            "    const tags = (item.tags || []).slice(1, 3).join(' · ');\n"
+            + "    // 列表接口没有「已完结 / 连载中」（只有 /episodes 的 meta 才有 status），\n"
+            + "    // 这里不伪造状态，用真实热度值占同一行位置。\n"
+            + "    const heat = item.play_cnt ? `热度 ${fmtCount(item.play_cnt)}` : '';\n"
+            + "    // 题材行：category 形如「爱情 / 都市爱情 / 日久生情」，取前两项\n"
+            + "    const cate = String(item.category || '').split('/').map((s) => s.trim())\n"
+            + "      .filter(Boolean).slice(0, 2).join(' · ');",
+            '卡片补 heat / cate');
+
+          // 5.4 卡片模板：剧名 → 状态行 → 题材行
+          patch(APP,
+            "      <div class=\"tags\">${esc(tags || (item.abstract ? String(item.abstract).slice(0, 20) : ''))}</div>",
+            "      ${heat ? `<div class=\"status\">${esc(heat)}</div>` : ''}\n"
+            + "      <div class=\"tags\">${esc(cate || tags || (item.abstract ? String(item.abstract).slice(0, 20) : ''))}</div>",
+            '卡片模板插入状态行、题材行优先');
+
+          // 5.5 首页交给皮肤渲染
+          patch(APP,
+            "      if (tab === 'home') await loadRank('recommend', '推荐榜');",
+            "      if (tab === 'home') {\n"
+            + "        // 侧栏版皮肤接管「发现短剧」页；皮肤文件缺失时退回上游推荐榜\n"
+            + "        if (window.__hgSkin && typeof window.__hgSkin.renderHome === 'function') {\n"
+            + "          await window.__hgSkin.renderHome();\n"
+            + "        } else {\n"
+            + "          await loadRank('recommend', '推荐榜');\n"
+            + "        }\n"
+            + "      }",
+            'home 分支改调皮肤');
+
+          // 5.6 切页时通知皮肤同步页头
+          patch(APP,
+            "    state.tab = tab;\n    state.items = [];\n    document.querySelectorAll('.tab').forEach((b) => {\n      b.classList.toggle('active', b.dataset.tab === tab);\n    });",
+            "    state.tab = tab;\n    state.items = [];\n    document.querySelectorAll('.tab').forEach((b) => {\n      b.classList.toggle('active', b.dataset.tab === tab);\n    });\n"
+            + "    if (window.__hgSkin && typeof window.__hgSkin.onTab === 'function') {\n"
+            + "      window.__hgSkin.onTab(tab);\n"
+            + "    }",
+            'loadTab 通知皮肤');
+
+          // 5.7 默认浅色（对齐官方网页版）
+          patch(APP,
+            "localStorage.getItem('hg_theme') || 'dark'",
+            "localStorage.getItem('hg_theme') || 'light'",
+            '默认主题改浅色');
+
+          // 5.8 暴露皮肤层桥（app.js 是 IIFE 闭包，不暴露拿不到）
+          patch(APP,
+            '  // ---------- 启动 ----------',
+            '  /* ---------- 皮肤层桥：把闭包里的必要能力交给 hg-skin.js ---------- */\n'
+            + '  window.__hg = {\n'
+            + '    api,\n'
+            + '    state,\n'
+            + '    inf,\n'
+            + '    cardTemplate,\n'
+            + '    bindCards,\n'
+            + '    setStatus,\n'
+            + '    seenParam,\n'
+            + '    resetPaging,\n'
+            + '    fetchPageInto,\n'
+            + '  };\n\n'
+            + '  // ---------- 启动 ----------',
+            '暴露 window.__hg');
 
           console.log('全部补丁应用成功（共 ' + step + ' 处）');
           PATCH_JS
