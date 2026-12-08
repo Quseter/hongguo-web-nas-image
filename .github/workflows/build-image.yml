@@ -16,9 +16,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "hongguo-web 版本号（对应上游标签 v<版本号>）"
+        description: "上游版本号（对应标签 v<版本号>）"
         required: false
         default: "1.4.0"
+      suffix:
+        description: "镜像标签后缀（改动过源码就打新后缀，避免覆盖旧镜像）"
+        required: false
+        default: "nas1"
   push:
     branches: [main]
     paths:
@@ -41,10 +45,1189 @@ jobs:
         id: meta
         run: |
           VERSION="${{ inputs.version || '1.4.0' }}"
+          SUFFIX="${{ inputs.suffix || 'nas1' }}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=hongguo-web:${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "base=hongguo-web-${VERSION}-amd64" >> "$GITHUB_OUTPUT"
-          echo "构建版本：${VERSION}"
+          echo "suffix=${SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "tag=hongguo-web:${VERSION}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "base=hongguo-web-${VERSION}-${SUFFIX}-amd64" >> "$GITHUB_OUTPUT"
+          echo "rel=v${VERSION}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "上游版本 v${VERSION}，镜像标签 hongguo-web:${VERSION}-${SUFFIX}"
+
+      - name: 生成 overlay 文件（内联，免去单独上传）
+        run: |
+          mkdir -p overlay/server/src/service overlay/web
+          cat > overlay/server/src/service/nfo.js <<'NFO_JS'
+          'use strict';
+          /**
+           * 下载成品的配套元数据（.nfo）。
+           *
+           * 下载目录结构：<下载根>/<剧名>/第N集.mp4
+           * 写入后：      <下载根>/<剧名>/tvshow.nfo   剧集级
+           *               <下载根>/<剧名>/第N集.nfo    单集级
+           *               <下载根>/<剧名>/poster.jpg   封面（尽力而为，失败不影响下载）
+           *
+           * 格式取 Kodi / Jellyfin / Emby 通用的一套，媒体库可直接刮削而无需联网匹配。
+           *
+           * 所有写入都是「先写 .part 再改名」，中断不会留下半截文件；
+           * 任何异常都向上抛，由调用方（download.js）降级为一条 WARN —— 元数据写不进去
+           * 绝不能影响视频本身的落盘。
+           */
+
+          const fs = require('fs');
+          const path = require('path');
+
+          const SERIES_FILE = 'tvshow.nfo';
+          const POSTER_FILE = 'poster.jpg';
+
+          /** 封面抓取超时（毫秒）。元数据是锦上添花，不值得为它卡住下载流程。 */
+          const POSTER_TIMEOUT_MS = 10000;
+
+          /** XML 文本转义。 */
+          function esc(v) {
+            return String(v === null || v === undefined ? '' : v)
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;')
+              .replace(/"/g, '&quot;')
+              .replace(/'/g, '&apos;');
+          }
+
+          /** 取字符串字段；非字符串/对象一律视作空。 */
+          function s(o, k) {
+            if (o === null || o === undefined) return '';
+            const v = o[k];
+            if (v === null || v === undefined) return '';
+            if (typeof v === 'object') return '';
+            return String(v).trim();
+          }
+
+          /** 取数组字段；非数组一律视作空数组。 */
+          function arr(o, k) {
+            if (o === null || o === undefined) return [];
+            const v = o[k];
+            return Array.isArray(v) ? v : [];
+          }
+
+          /** 生成一个标签；值为空则整行省略，避免出现 <plot></plot> 这种空壳。 */
+          function tag(name, value) {
+            const v = value === null || value === undefined ? '' : String(value).trim();
+            return v === '' ? '' : '  <' + name + '>' + esc(v) + '</' + name + '>\n';
+          }
+
+          /** 原子写文本。 */
+          function writeAtomic(file, text) {
+            const tmp = file + '.part';
+            fs.writeFileSync(tmp, text, 'utf8');
+            fs.renameSync(tmp, file);
+          }
+
+          /**
+           * 上游 create_time 归一化成 YYYY-MM-DD。
+           * 上游给的是秒或毫秒时间戳；识别不了就返回空串（宁可缺字段也不要写错日期）。
+           */
+          function dateOf(createTime) {
+            const n = Number(createTime);
+            if (!Number.isFinite(n) || n <= 0) return '';
+            // 小于 1e11 视为秒（对应 1973 年之后），否则视为毫秒
+            const ms = n < 1e11 ? n * 1000 : n;
+            const d = new Date(ms);
+            if (Number.isNaN(d.getTime())) return '';
+            const p = (x) => String(x).padStart(2, '0');
+            return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+          }
+
+          /** 时长（秒）-> 分钟（整数，至少 1）。 */
+          function minutesOf(duration) {
+            const n = Number(duration);
+            if (!Number.isFinite(n) || n <= 0) return 0;
+            return Math.max(1, Math.round(n / 60));
+          }
+
+          /**
+           * 写剧集级 tvshow.nfo 与封面。
+           *
+           * @param {string} dir 剧集目录（不存在则创建）
+           * @param {object|null} meta Client.getEpisodes 返回的 meta
+           * @param {string} seriesId 剧集 id（写进 uniqueid，便于媒体库去重）
+           */
+          function writeSeries(dir, meta, seriesId) {
+            const m = meta === null || meta === undefined ? {} : meta;
+            const sid = String(seriesId === null || seriesId === undefined ? '' : seriesId);
+            const title = s(m, 'title') || sid;
+
+            let x = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<tvshow>\n';
+            x += tag('title', title);
+            x += tag('plot', s(m, 'abstract'));
+            x += tag('studio', s(m, 'copyright'));
+            x += tag('status', s(m, 'status'));
+            const premiered = dateOf(m.create_time);
+            x += tag('premiered', premiered);
+            x += tag('year', premiered === '' ? '' : premiered.slice(0, 4));
+            for (const g of arr(m, 'category')) {
+              if (typeof g === 'string') x += tag('genre', g);
+            }
+            for (const t of arr(m, 'tags')) {
+              if (typeof t === 'string') x += tag('tag', t);
+            }
+            for (const c of arr(m, 'celebrities')) {
+              if (c === null || typeof c !== 'object') continue;
+              const name = s(c, '演员');
+              if (name === '') continue;
+              x += '  <actor>\n';
+              x += '    <name>' + esc(name) + '</name>\n';
+              const role = s(c, '角色');
+              if (role !== '') x += '    <role>' + esc(role) + '</role>\n';
+              const avatar = s(c, '头像');
+              if (avatar !== '') x += '    <thumb>' + esc(avatar) + '</thumb>\n';
+              x += '  </actor>\n';
+            }
+            x += tag('thumb', s(m, 'cover'));
+            if (sid !== '') x += '  <uniqueid type="hongguo">' + esc(sid) + '</uniqueid>\n';
+            x += '</tvshow>\n';
+
+            fs.mkdirSync(dir, { recursive: true });
+            writeAtomic(path.join(dir, SERIES_FILE), x);
+
+            // 封面尽力而为：失败只影响 poster.jpg，不影响 nfo 与视频
+            savePoster(dir, s(m, 'cover')).catch(() => { /* 静默放弃 */ });
+          }
+
+          /**
+           * 写单集 nfo。文件名与视频同名（"第N集.mp4" -> "第N集.nfo"），媒体库才能配对。
+           *
+           * @param {string} dir 剧集目录
+           * @param {object} ep 单集对象 {index, vid, title, duration, cover}
+           * @param {object|null} meta 剧集 meta（取剧名与简介）
+           */
+          function writeEpisode(dir, ep, meta) {
+            if (ep === null || ep === undefined) return;
+            const idx = Number(ep.index) || 0;
+            if (idx <= 0) return;
+            const m = meta === null || meta === undefined ? {} : meta;
+
+            let x = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<episodedetails>\n';
+            x += tag('title', s(ep, 'title') || ('第' + idx + '集'));
+            x += tag('showtitle', s(m, 'title'));
+            x += '  <season>1</season>\n';
+            x += '  <episode>' + idx + '</episode>\n';
+            x += tag('plot', s(m, 'abstract'));
+            const mins = minutesOf(ep.duration);
+            if (mins > 0) x += '  <runtime>' + mins + '</runtime>\n';
+            x += tag('thumb', s(ep, 'cover') || s(m, 'cover'));
+            const vid = s(ep, 'vid');
+            if (vid !== '') x += '  <uniqueid type="hongguo">' + esc(vid) + '</uniqueid>\n';
+            x += '</episodedetails>\n';
+
+            fs.mkdirSync(dir, { recursive: true });
+            writeAtomic(path.join(dir, '第' + idx + '集.nfo'), x);
+          }
+
+          /**
+           * 抓封面存成 poster.jpg。
+           *
+           * 只接受图片响应；非 2xx、非图片、超时或体积过大都直接放弃。
+           * 已有 poster.jpg 时不重复抓（避免每次任务都打一次上游图床）。
+           */
+          async function savePoster(dir, url) {
+            if (url === '' || !/^https?:\/\//i.test(url)) return;
+            const dest = path.join(dir, POSTER_FILE);
+            try {
+              if (fs.existsSync(dest) && fs.statSync(dest).size > 0) return;
+            } catch (e) {
+              return;
+            }
+
+            const ctl = new AbortController();
+            const timer = setTimeout(() => ctl.abort(), POSTER_TIMEOUT_MS);
+            try {
+              const res = await fetch(url, {
+                signal: ctl.signal,
+                headers: {
+                  'User-Agent': 'hongguo-web/1.0',
+                  Accept: 'image/*,*/*;q=0.8',
+                },
+              });
+              if (!res.ok) return;
+              const ct = String(res.headers.get('content-type') || '').toLowerCase();
+              if (ct !== '' && !ct.startsWith('image/')) return;
+              const buf = Buffer.from(await res.arrayBuffer());
+              if (buf.length === 0 || buf.length > 8 * 1024 * 1024) return;
+              const tmp = dest + '.part';
+              fs.writeFileSync(tmp, buf);
+              fs.renameSync(tmp, dest);
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+
+          module.exports = {
+            writeSeries,
+            writeEpisode,
+            SERIES_FILE,
+            POSTER_FILE,
+          };
+          NFO_JS
+          cat > overlay/web/dl-manager.js <<'DLM_JS'
+          /* 下载管理面板
+           *
+           * 独立于 app.js：只读 localStorage 里的 hg_api / hg_key，不触碰 app.js 的任何状态，
+           * 因此与上游原有的「⤓ 下载进度」互不干扰。
+           *
+           * 两个页签：
+           *   任务    —— 服务端任务表：取消 / 重试失败集 / 移除记录
+           *   已下载  —— 扫描下载目录：按剧列出已落盘的集，可删单集或整部剧
+           */
+          (function () {
+            'use strict';
+
+            const API_BASE = localStorage.getItem('hg_api') || location.origin;
+            let API_KEY = localStorage.getItem('hg_key') || '';
+
+            /* ---------- 工具 ---------- */
+
+            function api(p, opts) {
+              const o = opts || {};
+              const sep = p.includes('?') ? '&' : '?';
+              const url = API_BASE + p + (API_KEY ? sep + 'api_key=' + encodeURIComponent(API_KEY) : '');
+              const headers = Object.assign({}, o.headers || {});
+              if (API_KEY) headers['x-api-key'] = API_KEY;
+              return fetch(url, Object.assign({}, o, { headers: headers })).then(function (res) {
+                return res.text().then(function (text) {
+                  let data = null;
+                  try { data = text ? JSON.parse(text) : null; } catch (e) { /* 非 JSON */ }
+                  if (!res.ok) {
+                    const detail = (data && (data.detail || data.message)) || ('HTTP ' + res.status);
+                    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+                  }
+                  return data;
+                });
+              });
+            }
+
+            function post(p, payload) {
+              return api(p, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload || {}),
+              });
+            }
+
+            function esc(v) {
+              return String(v === null || v === undefined ? '' : v)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+            }
+
+            function fmtSize(n) {
+              const b = Number(n) || 0;
+              if (b < 1024) return b + ' B';
+              if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+              if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+              return (b / 1073741824).toFixed(2) + ' GB';
+            }
+
+            const STATUS_TEXT = {
+              running: '下载中',
+              done: '已完成',
+              failed: '全部失败',
+              cancelled: '已取消',
+            };
+
+            /* ---------- 状态 ---------- */
+
+            let modal = null;
+            let bodyEl = null;
+            let msgEl = null;
+            let tab = 'tasks';
+            let timer = null;
+            let loading = false;
+
+            /* ---------- 骨架 ---------- */
+
+            function build() {
+              if (modal !== null) return;
+              modal = document.createElement('div');
+              modal.id = 'dlMgrModal';
+              modal.className = 'dlm-modal';
+              modal.hidden = true;
+              modal.innerHTML =
+                '<div class="dlm-panel" role="dialog" aria-label="下载管理">'
+                + '<div class="dlm-head">'
+                + '<h3>下载管理</h3>'
+                + '<div class="dlm-tabs">'
+                + '<button type="button" data-tab="tasks" class="on">任务</button>'
+                + '<button type="button" data-tab="files">已下载</button>'
+                + '</div>'
+                + '<button type="button" class="icon-btn" data-act="close" title="关闭">✕</button>'
+                + '</div>'
+                + '<div class="dlm-msg" id="dlMgrMsg"></div>'
+                + '<div class="dlm-body" id="dlMgrBody"></div>'
+                + '<div class="dlm-foot">'
+                + '<button type="button" class="btn" data-act="refresh">刷新</button>'
+                + '<button type="button" class="btn primary" data-act="close">关闭</button>'
+                + '</div>'
+                + '</div>';
+              document.body.appendChild(modal);
+              bodyEl = modal.querySelector('#dlMgrBody');
+              msgEl = modal.querySelector('#dlMgrMsg');
+
+              modal.addEventListener('click', function (ev) {
+                const t = ev.target;
+                if (t === modal) { close(); return; }
+                const el = t.closest ? t.closest('[data-act],[data-tab]') : null;
+                if (el === null) return;
+                if (el.dataset.tab) { switchTab(el.dataset.tab); return; }
+                handle(el.dataset.act, el.dataset);
+              });
+            }
+
+            function say(text, isErr) {
+              if (msgEl === null) return;
+              msgEl.textContent = text || '';
+              msgEl.className = 'dlm-msg' + (text ? ' show' : '') + (isErr ? ' err' : '');
+            }
+
+            /* ---------- 渲染 ---------- */
+
+            function renderTasks(tasks) {
+              if (!tasks || tasks.length === 0) {
+                return '<div class="dlm-empty">暂无下载任务。<br>在剧集页面点「下载」即可发起批量下载。</div>';
+              }
+              return tasks.map(function (t) {
+                const st = t.status || '';
+                const total = Number(t.total) || 0;
+                const done = Number(t.done) || 0;
+                const pct = total > 0 ? Math.round(done / total * 100) : 0;
+                const failed = Array.isArray(t.failed) ? t.failed : [];
+                let ops = '';
+                if (st === 'running') {
+                  ops += '<button type="button" class="btn" data-act="cancel" data-id="' + esc(t.id) + '">取消</button>';
+                } else {
+                  if (failed.length > 0) {
+                    ops += '<button type="button" class="btn" data-act="retry" data-id="' + esc(t.id) + '">重试失败集</button>';
+                  }
+                  ops += '<button type="button" class="btn" data-act="remove" data-id="' + esc(t.id) + '">移除记录</button>';
+                }
+                const failHtml = failed.length > 0
+                  ? '<ul class="dlm-fail">' + failed.map(function (f) {
+                    return '<li>第 ' + esc(f.index) + ' 集：' + esc(f.error || '未知原因')
+                      + '（已重试 ' + (Number(f.retries) || 0) + ' 次）</li>';
+                  }).join('') + '</ul>'
+                  : '';
+                return '<div class="dlm-card">'
+                  + '<div class="dlm-row"><b>' + esc(t.title || t.series_id) + '</b>'
+                  + '<span class="dlm-badge dlm-' + esc(st) + '">' + esc(STATUS_TEXT[st] || st) + '</span></div>'
+                  + '<div class="dlm-sub">' + done + ' / ' + total + ' 集 · ' + pct + '%</div>'
+                  + '<div class="dlm-bar"><i style="width:' + pct + '%"></i></div>'
+                  + failHtml
+                  + '<div class="dlm-ops">' + ops + '</div>'
+                  + '</div>';
+              }).join('');
+            }
+
+            function renderFiles(data) {
+              const list = (data && data.series) || [];
+              if (list.length === 0) {
+                return '<div class="dlm-empty">下载目录里还没有成品。'
+                  + (data && data.root ? '<br><span class="dlm-path">' + esc(data.root) + '</span>' : '')
+                  + '</div>';
+              }
+              return list.map(function (s) {
+                const files = Array.isArray(s.files) ? s.files : [];
+                const rows = files.map(function (f) {
+                  return '<li>'
+                    + '<span class="dlm-fname">' + esc(f.name) + '</span>'
+                    + '<span class="dlm-dim">' + fmtSize(f.size) + (f.has_nfo ? '' : ' · 缺 nfo') + '</span>'
+                    + '<button type="button" class="dlm-x" data-act="delfile" data-dir="' + esc(s.name)
+                    + '" data-index="' + esc(f.index) + '">删除</button>'
+                    + '</li>';
+                }).join('');
+                return '<div class="dlm-card">'
+                  + '<div class="dlm-row"><b>' + esc(s.name) + '</b>'
+                  + '<span class="dlm-tag' + (s.has_tvshow_nfo ? ' on' : '') + '">nfo</span>'
+                  + '<span class="dlm-tag' + (s.has_poster ? ' on' : '') + '">封面</span></div>'
+                  + '<div class="dlm-sub">' + s.count + ' 集 · ' + fmtSize(s.total_size) + '</div>'
+                  + '<details class="dlm-files"><summary>查看集列表</summary><ul>' + rows + '</ul></details>'
+                  + '<div class="dlm-ops">'
+                  + '<button type="button" class="btn danger" data-act="delall" data-dir="' + esc(s.name) + '">删除整部剧</button>'
+                  + '</div>'
+                  + '</div>';
+              }).join('');
+            }
+
+            /* ---------- 数据 ---------- */
+
+            function load() {
+              if (loading) return Promise.resolve();
+              loading = true;
+              API_KEY = localStorage.getItem('hg_key') || '';
+              const req = tab === 'tasks' ? api('/download/tasks') : api('/download/files');
+              return req.then(function (j) {
+                if (tab === 'tasks') {
+                  bodyEl.innerHTML = renderTasks(j.tasks);
+                } else {
+                  bodyEl.innerHTML = renderFiles(j);
+                }
+              }).catch(function (e) {
+                bodyEl.innerHTML = '<div class="dlm-empty">读取失败：' + esc(e.message) + '</div>';
+              }).then(function () {
+                loading = false;
+                schedulePoll();
+              });
+            }
+
+            function schedulePoll() {
+              if (timer !== null) { clearInterval(timer); timer = null; }
+              if (modal === null || modal.hidden) return;
+              // 只在「任务」页签且确有进行中的任务时轮询，避免空转
+              if (tab !== 'tasks') return;
+              if (bodyEl === null || bodyEl.querySelector('.dlm-running') === null) {
+                if (bodyEl !== null && bodyEl.innerHTML.indexOf('下载中') === -1) return;
+              }
+              timer = setInterval(load, 2500);
+            }
+
+            function switchTab(next) {
+              tab = next === 'files' ? 'files' : 'tasks';
+              const btns = modal.querySelectorAll('.dlm-tabs button');
+              for (let i = 0; i < btns.length; i++) {
+                btns[i].classList.toggle('on', btns[i].dataset.tab === tab);
+              }
+              say('');
+              load();
+            }
+
+            /* ---------- 操作 ---------- */
+
+            function handle(act, d) {
+              if (act === 'close') { close(); return; }
+              if (act === 'refresh') { say(''); load(); return; }
+
+              if (act === 'cancel') {
+                say('正在取消…');
+                post('/download/task/cancel', { id: d.id })
+                  .then(function () { say('已取消：正在跑的集下完即停，其余不再开始。'); return load(); })
+                  .catch(function (e) { say('取消失败：' + e.message, true); });
+                return;
+              }
+              if (act === 'retry') {
+                say('正在重试…');
+                post('/download/task/retry', { id: d.id })
+                  .then(function () { say('已重新排队。'); return load(); })
+                  .catch(function (e) { say('重试失败：' + e.message, true); });
+                return;
+              }
+              if (act === 'remove') {
+                post('/download/task/remove', { id: d.id })
+                  .then(function () { say('记录已移除（磁盘上的成品保留）。'); return load(); })
+                  .catch(function (e) { say('移除失败：' + e.message, true); });
+                return;
+              }
+              if (act === 'delfile') {
+                const idx = Number(d.index);
+                if (!window.confirm('确定删除「' + d.dir + '」第 ' + idx + ' 集？\n该文件将从 NAS 上永久删除，无法恢复。')) return;
+                post('/download/files/delete', { dir: d.dir, index: idx })
+                  .then(function () { say('已删除第 ' + idx + ' 集。'); return load(); })
+                  .catch(function (e) { say('删除失败：' + e.message, true); });
+                return;
+              }
+              if (act === 'delall') {
+                if (!window.confirm('确定删除整部剧「' + d.dir + '」？\n该目录下的全部视频与元数据将被永久删除，无法恢复。')) return;
+                post('/download/files/delete', { dir: d.dir })
+                  .then(function () { say('已删除整部剧。'); return load(); })
+                  .catch(function (e) { say('删除失败：' + e.message, true); });
+              }
+            }
+
+            /* ---------- 开关 ---------- */
+
+            function open() {
+              build();
+              modal.hidden = false;
+              say('');
+              load();
+            }
+
+            function close() {
+              if (modal !== null) modal.hidden = true;
+              if (timer !== null) { clearInterval(timer); timer = null; }
+            }
+
+            function injectButton() {
+              const dlBtn = document.getElementById('dlBtn');
+              if (dlBtn === null || document.getElementById('dlMgrBtn') !== null) return;
+              const btn = document.createElement('button');
+              btn.id = 'dlMgrBtn';
+              btn.type = 'button';
+              btn.className = 'icon-btn';
+              btn.title = '下载管理';
+              btn.innerHTML = '<span aria-hidden="true">🗂</span>';
+              btn.addEventListener('click', open);
+              dlBtn.parentNode.insertBefore(btn, dlBtn.nextSibling);
+            }
+
+            if (document.readyState === 'loading') {
+              document.addEventListener('DOMContentLoaded', injectButton);
+            } else {
+              injectButton();
+            }
+          })();
+          DLM_JS
+          cat > overlay/web/dl-manager.css <<'DLM_CSS'
+          /* 下载管理面板样式
+           * 全部走 styles.css 里的语义变量，因此深色 / 浅色主题自动跟随，不需要额外适配。
+           */
+
+          .dlm-modal {
+            position: fixed;
+            inset: 0;
+            z-index: 1200;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            background: rgba(0, 0, 0, .55);
+            backdrop-filter: blur(2px);
+          }
+
+          .dlm-modal[hidden] { display: none; }
+
+          .dlm-panel {
+            display: flex;
+            flex-direction: column;
+            width: min(720px, 100%);
+            max-height: min(82vh, 720px);
+            background: var(--bg-elev);
+            border: 1px solid var(--line);
+            border-radius: var(--radius);
+            box-shadow: var(--shadow);
+            color: var(--fg);
+            overflow: hidden;
+          }
+
+          .dlm-head {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 14px;
+            border-bottom: 1px solid var(--line);
+            flex: 0 0 auto;
+          }
+
+          .dlm-head h3 {
+            margin: 0;
+            font-size: 16px;
+            font-weight: 600;
+          }
+
+          .dlm-tabs {
+            display: flex;
+            gap: 6px;
+            margin-left: auto;
+          }
+
+          .dlm-tabs button {
+            padding: 5px 12px;
+            border: 1px solid var(--line);
+            border-radius: 999px;
+            background: transparent;
+            color: var(--fg-dim);
+            font: inherit;
+            font-size: 13px;
+            cursor: pointer;
+          }
+
+          .dlm-tabs button.on {
+            background: var(--brand);
+            border-color: var(--brand);
+            color: #fff;
+          }
+
+          .dlm-msg {
+            display: none;
+            padding: 8px 14px;
+            font-size: 13px;
+            color: var(--fg-dim);
+            background: var(--bg-elev2);
+            border-bottom: 1px solid var(--line);
+            flex: 0 0 auto;
+          }
+
+          .dlm-msg.show { display: block; }
+          .dlm-msg.err { color: var(--err); }
+
+          .dlm-body {
+            flex: 1 1 auto;
+            overflow-y: auto;
+            padding: 12px 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+          }
+
+          .dlm-empty {
+            padding: 28px 12px;
+            text-align: center;
+            color: var(--fg-mute);
+            font-size: 14px;
+            line-height: 1.7;
+          }
+
+          .dlm-path {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 12px;
+            word-break: break-all;
+          }
+
+          .dlm-card {
+            padding: 12px;
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            background: var(--bg-elev2);
+          }
+
+          .dlm-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+          }
+
+          .dlm-row b {
+            font-size: 15px;
+            font-weight: 600;
+            word-break: break-all;
+          }
+
+          .dlm-sub {
+            margin-top: 4px;
+            font-size: 13px;
+            color: var(--fg-dim);
+          }
+
+          .dlm-bar {
+            margin-top: 8px;
+            height: 6px;
+            border-radius: 999px;
+            background: var(--line);
+            overflow: hidden;
+          }
+
+          .dlm-bar i {
+            display: block;
+            height: 100%;
+            background: linear-gradient(90deg, var(--brand), var(--brand-2));
+            transition: width .3s ease;
+          }
+
+          .dlm-badge {
+            margin-left: auto;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 12px;
+            border: 1px solid var(--line);
+            color: var(--fg-dim);
+          }
+
+          .dlm-badge.dlm-running { color: var(--accent); border-color: var(--accent); }
+          .dlm-badge.dlm-done { color: var(--ok); border-color: var(--ok); }
+          .dlm-badge.dlm-failed { color: var(--err); border-color: var(--err); }
+          .dlm-badge.dlm-cancelled { color: var(--fg-mute); }
+
+          .dlm-tag {
+            padding: 1px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            border: 1px solid var(--line);
+            color: var(--fg-mute);
+          }
+
+          .dlm-tag.on { color: var(--ok); border-color: var(--ok); }
+
+          .dlm-fail {
+            margin: 8px 0 0;
+            padding-left: 18px;
+            font-size: 12px;
+            color: var(--err);
+            line-height: 1.6;
+            word-break: break-all;
+          }
+
+          .dlm-files {
+            margin-top: 8px;
+            font-size: 13px;
+          }
+
+          .dlm-files summary {
+            cursor: pointer;
+            color: var(--fg-dim);
+            user-select: none;
+          }
+
+          .dlm-files ul {
+            margin: 6px 0 0;
+            padding: 0;
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+          }
+
+          .dlm-files li {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 5px 8px;
+            border-radius: 8px;
+            background: var(--bg-elev);
+          }
+
+          .dlm-fname { flex: 1 1 auto; word-break: break-all; }
+          .dlm-dim { color: var(--fg-mute); font-size: 12px; white-space: nowrap; }
+
+          .dlm-x {
+            padding: 2px 8px;
+            border: 1px solid var(--line);
+            border-radius: 6px;
+            background: transparent;
+            color: var(--fg-dim);
+            font: inherit;
+            font-size: 12px;
+            cursor: pointer;
+          }
+
+          .dlm-x:hover { color: var(--err); border-color: var(--err); }
+
+          .dlm-ops {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-top: 10px;
+          }
+
+          .dlm-ops .btn { padding: 5px 12px; font-size: 13px; }
+
+          .dlm-ops .btn.danger { color: var(--err); border-color: var(--err); }
+
+          .dlm-foot {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
+            padding: 10px 14px;
+            border-top: 1px solid var(--line);
+            flex: 0 0 auto;
+          }
+
+          @media (max-width: 560px) {
+            .dlm-head { flex-wrap: wrap; }
+            .dlm-tabs { margin-left: 0; }
+          }
+          DLM_CSS
+          cat > overlay/patch.js <<'PATCH_JS'
+          'use strict';
+          /**
+           * 把「下载管理 + nfo」打进上游源码。
+           *
+           * 用法：node patch.js <上游源码根目录>
+           *
+           * 设计原则：只做「新增文件 + 定点字符串替换」。每个锚点都必须精确命中，
+           * 命中失败立即抛错退出 —— 宁可构建失败，也不要产出一个半改半没改的镜像。
+           *
+           * 上游升级时若锚点变了，这里会明确报出是哪一个锚点没命中。
+           */
+
+          const fs = require('fs');
+          const path = require('path');
+
+          const root = process.argv[2];
+          if (!root) {
+            console.error('用法：node patch.js <上游源码根目录>');
+            process.exit(1);
+          }
+          const ROOT = path.resolve(root);
+          const SELF = __dirname;
+
+          let step = 0;
+          function ok(msg) {
+            step++;
+            console.log('  [' + step + '] ' + msg);
+          }
+
+          /** 读文件（保留原换行）。 */
+          function read(rel) {
+            return fs.readFileSync(path.join(ROOT, rel), 'utf8');
+          }
+
+          /** 写文件，统一 LF，避免 Windows 上写出 CRLF 破坏 Dockerfile 续行。 */
+          function write(rel, text) {
+            const f = path.join(ROOT, rel);
+            fs.mkdirSync(path.dirname(f), { recursive: true });
+            fs.writeFileSync(f, text.replace(/\r\n/g, '\n'), 'utf8');
+          }
+
+          /** 定点替换：锚点必须恰好出现一次。 */
+          function patch(rel, anchor, replacement, label) {
+            const src = read(rel);
+            const n = src.split(anchor).length - 1;
+            if (n !== 1) {
+              throw new Error('锚点未命中（或出现 ' + n + ' 次）：' + rel + ' ← ' + label);
+            }
+            write(rel, src.replace(anchor, replacement));
+            ok('patch ' + rel + ' ← ' + label);
+          }
+
+          /** 复制新增文件。 */
+          function add(fromRel, toRel) {
+            const src = path.join(SELF, fromRel);
+            if (!fs.existsSync(src)) throw new Error('缺少新增文件：' + fromRel);
+            write(toRel, fs.readFileSync(src, 'utf8'));
+            ok('add   ' + toRel);
+          }
+
+          console.log('目标目录：' + ROOT);
+
+          /* ───────────── 1. 新增文件 ───────────── */
+          add('server/src/service/nfo.js', 'server/src/service/nfo.js');
+          add('web/dl-manager.js', 'web/dl-manager.js');
+          add('web/dl-manager.css', 'web/dl-manager.css');
+
+          /* ───────────── 2. download.js ───────────── */
+          const DL = 'server/src/service/download.js';
+
+          // 2.1 引入 nfo 模块
+          patch(DL,
+            "const Client = require('./client');\nconst Stream = require('./stream');",
+            "const Client = require('./client');\nconst Stream = require('./stream');\nconst Nfo = require('./nfo');",
+            '引入 nfo 模块');
+
+          // 2.2 任务对象补两个字段
+          patch(DL,
+            "    status: 'running', // running | done | failed（全集失败才算 failed）\n",
+            "    status: 'running', // running | done | failed（全集失败才算 failed）\n"
+            + "    meta: null,        // 剧集 meta，写 nfo 用\n"
+            + "    cancelled: false,  // 用户取消标记\n",
+            '任务对象补 meta / cancelled');
+
+          // 2.3 任务开始时写剧集级 nfo
+          patch(DL,
+            "  const title = Json.optStr(meta === null ? null : meta.title, '');\n"
+            + "  const t = createTask(sid, title === '' ? sid : title, sel);\n",
+            "  const title = Json.optStr(meta === null ? null : meta.title, '');\n"
+            + "  const t = createTask(sid, title === '' ? sid : title, sel);\n"
+            + "  t.meta = meta;\n"
+            + "  // 元数据写失败只记一条 WARN，绝不能影响视频下载本身\n"
+            + "  try {\n"
+            + "    Nfo.writeSeries(t.dir, meta, sid);\n"
+            + "  } catch (e) {\n"
+            + "    Log.warn('写入 tvshow.nfo 失败（' + t.title + '）：' + errMsg(e));\n"
+            + "  }\n",
+            '任务开始时写 tvshow.nfo');
+
+          // 2.4 每集落盘后写单集 nfo
+          patch(DL,
+            "      t.done++;\n      t.files.push({ index: idx, size: fs.statSync(dest).size });\n",
+            "      t.done++;\n      t.files.push({ index: idx, size: fs.statSync(dest).size });\n"
+            + "      try {\n"
+            + "        Nfo.writeEpisode(t.dir, ep, t.meta);\n"
+            + "      } catch (e) {\n"
+            + "        Log.warn('写入第 ' + idx + ' 集 nfo 失败：' + errMsg(e));\n"
+            + "      }\n",
+            '每集落盘后写单集 nfo');
+
+          // 2.5 worker 支持取消
+          patch(DL,
+            "      const i = cursor++;\n      if (i >= sel.length) return;\n      await downloadOne(t, sel[i]);\n",
+            "      const i = cursor++;\n      if (i >= sel.length) return;\n"
+            + "      // 已取消：不再领取新集；正在跑的那几集会下完（中途强杀会留下坏文件）\n"
+            + "      if (t.cancelled) return;\n"
+            + "      await downloadOne(t, sel[i]);\n",
+            'worker 支持取消');
+
+          // 2.6 结束状态识别取消
+          patch(DL,
+            "  t.status = t.done === 0 ? 'failed' : 'done';\n",
+            "  t.status = t.cancelled ? 'cancelled' : (t.done === 0 ? 'failed' : 'done');\n",
+            '结束状态识别取消');
+
+          // 2.7 快照暴露 cancelled
+          patch(DL,
+            "  s.reused = t.reused;\n",
+            "  s.reused = t.reused;\n  s.cancelled = t.cancelled;\n",
+            '快照暴露 cancelled');
+
+          // 2.8 追加管理函数
+          const MANAGE = `
+          /* ==================== 下载管理：任务侧 ==================== */
+
+          /** 全部任务，按开始时间倒序（新的在前）。 */
+          function list() {
+            const out = [];
+            for (const t of TASKS.values()) out.push(t);
+            out.sort((a, b) => b.startedAt - a.startedAt);
+            return out;
+          }
+
+          /**
+           * 取消进行中的任务：尚未领取的集不再开始，正在跑的会下完。
+           * 之所以不「立刻杀死」：强杀会留下写了一半的 mp4，反而要人工清理。
+           */
+          function cancel(id) {
+            const t = get(id);
+            if (t === null) throw new Error('任务不存在或已过期');
+            if (t.status !== 'running') throw new Error('该任务已结束，无需取消');
+            t.cancelled = true;
+            Log.info('下载任务 ' + t.id + ' 已被用户取消：' + t.title);
+            return t;
+          }
+
+          /** 从任务表移除一条记录。只删记录，不动磁盘上已下载的成品。 */
+          function remove(id) {
+            const t = get(id);
+            if (t === null) throw new Error('任务不存在或已过期');
+            if (t.status === 'running') throw new Error('任务正在下载中，请先取消');
+            TASKS.delete(t.id);
+            return t;
+          }
+
+          /* ==================== 下载管理：磁盘侧 ==================== */
+
+          /** 成品文件名：第N集.mp4 */
+          const EP_RE = /^第(\\d+)集\\.mp4$/;
+
+          /**
+           * 扫描下载目录，列出每部剧已落盘的成品。
+           * 这是「已下载」的权威来源 —— 任务表在内存里，重启即丢，磁盘不会。
+           */
+          function scanFiles() {
+            const root = downloadDir();
+            const out = [];
+            let entries = [];
+            try {
+              entries = fs.readdirSync(root, { withFileTypes: true });
+            } catch (e) {
+              return { root: root, series: [] };
+            }
+            for (const d of entries) {
+              if (!d.isDirectory()) continue;
+              const dir = path.join(root, d.name);
+              let items = [];
+              try {
+                items = fs.readdirSync(dir);
+              } catch (e) {
+                continue;
+              }
+              const files = [];
+              let total = 0;
+              for (const f of items) {
+                const m = EP_RE.exec(f);
+                if (m === null) continue;
+                let st = null;
+                try {
+                  st = fs.statSync(path.join(dir, f));
+                } catch (e) {
+                  continue;
+                }
+                if (!st.isFile()) continue;
+                const nfoPath = path.join(dir, f.replace(/\\.mp4$/, '.nfo'));
+                let hasNfo = false;
+                try {
+                  hasNfo = fs.statSync(nfoPath).isFile();
+                } catch (e) {
+                  hasNfo = false;
+                }
+                files.push({
+                  index: Number(m[1]),
+                  name: f,
+                  size: st.size,
+                  mtime: Math.floor(st.mtimeMs),
+                  has_nfo: hasNfo,
+                });
+                total += st.size;
+              }
+              files.sort((a, b) => a.index - b.index);
+              out.push({
+                name: d.name,
+                count: files.length,
+                total_size: total,
+                has_tvshow_nfo: fs.existsSync(path.join(dir, Nfo.SERIES_FILE)),
+                has_poster: fs.existsSync(path.join(dir, Nfo.POSTER_FILE)),
+                files: files,
+              });
+            }
+            out.sort((a, b) => a.name.localeCompare(b.name, 'zh'));
+            return { root: root, series: out };
+          }
+
+          /**
+           * 删除已下载的成品。
+           *
+           * @param {string} dirName 剧集目录名（必须是下载根的直接子目录）
+           * @param {number|null} index 集号；省略则删除整部剧目录
+           */
+          function deleteFiles(dirName, index) {
+            const name = String(dirName === null || dirName === undefined ? '' : dirName);
+            if (name === '' || name.includes('/') || name.includes('\\\\') || name.includes('..')) {
+              throw new Error('目录名非法');
+            }
+            const root = path.resolve(downloadDir());
+            const dir = path.join(root, name);
+            // 二次校验：解析后必须正好是下载根的直接子目录，挡掉一切越界写法
+            if (path.dirname(path.resolve(dir)) !== root) throw new Error('目录名非法');
+
+            let st = null;
+            try {
+              st = fs.statSync(dir);
+            } catch (e) {
+              throw new Error('目录不存在');
+            }
+            if (!st.isDirectory()) throw new Error('不是目录');
+
+            if (index === null || index === undefined || index === '') {
+              fs.rmSync(dir, { recursive: true, force: true });
+              Log.info('已删除整部剧：' + name);
+              return { removed: name, whole: true };
+            }
+
+            const idx = Number(index);
+            if (!Number.isInteger(idx) || idx <= 0) throw new Error('集号非法');
+            let removed = 0;
+            for (const f of [path.join(dir, '第' + idx + '集.mp4'), path.join(dir, '第' + idx + '集.nfo')]) {
+              try {
+                fs.unlinkSync(f);
+                removed++;
+              } catch (e) { /* 不存在就算了 */ }
+            }
+            if (removed === 0) throw new Error('该集文件不存在');
+            Log.info('已删除 ' + name + ' 第 ' + idx + ' 集');
+            return { removed: '第' + idx + '集', whole: false };
+          }
+
+          `;
+
+          patch(DL,
+            'module.exports = {\n  start,\n  retry,\n  get,\n  snapshot,\n  MAX_RETRIES,\n};',
+            MANAGE
+            + 'module.exports = {\n  start,\n  retry,\n  get,\n  snapshot,\n  list,\n  cancel,\n  remove,\n  scanFiles,\n  deleteFiles,\n  MAX_RETRIES,\n};',
+            '追加管理函数并导出');
+
+          /* ───────────── 3. server.js ───────────── */
+          const ROUTES = `    // ---- 下载管理：任务列表 / 取消 / 移除记录 / 已下载文件 ----
+              // 与 /download/task 同一套鉴权（需 api_key）。
+              if (pathname === '/download/tasks') {
+                if (method !== 'GET') {
+                  Res.fail(req, res, 405, '请用 GET');
+                  return;
+                }
+                const m = Json.obj();
+                m.tasks = Download.list().map((t) => Download.snapshot(t));
+                Res.json(req, res, 200, m);
+                return;
+              }
+
+              if (pathname === '/download/task/cancel') {
+                if (method !== 'POST') {
+                  Res.fail(req, res, 405, '请用 POST');
+                  return;
+                }
+                const payload = await readJson(req);
+                const id = payload.id !== undefined && payload.id !== null ? String(payload.id).trim() : '';
+                if (id === '') {
+                  Res.fail(req, res, 400, '缺少 id');
+                  return;
+                }
+                let t;
+                try {
+                  t = Download.cancel(id);
+                } catch (e) {
+                  Res.fail(req, res, 400, errText(e));
+                  return;
+                }
+                sendTask(req, res, t);
+                return;
+              }
+
+              if (pathname === '/download/task/remove') {
+                if (method !== 'POST') {
+                  Res.fail(req, res, 405, '请用 POST');
+                  return;
+                }
+                const payload = await readJson(req);
+                const id = payload.id !== undefined && payload.id !== null ? String(payload.id).trim() : '';
+                if (id === '') {
+                  Res.fail(req, res, 400, '缺少 id');
+                  return;
+                }
+                let t;
+                try {
+                  t = Download.remove(id);
+                } catch (e) {
+                  Res.fail(req, res, 400, errText(e));
+                  return;
+                }
+                sendTask(req, res, t);
+                return;
+              }
+
+              if (pathname === '/download/files') {
+                if (method !== 'GET') {
+                  Res.fail(req, res, 405, '请用 GET');
+                  return;
+                }
+                Res.json(req, res, 200, Download.scanFiles());
+                return;
+              }
+
+              // 破坏性操作：删磁盘上的成品。前端必须二次确认。
+              if (pathname === '/download/files/delete') {
+                if (method !== 'POST') {
+                  Res.fail(req, res, 405, '请用 POST');
+                  return;
+                }
+                const payload = await readJson(req);
+                const dirName = payload.dir !== undefined && payload.dir !== null ? String(payload.dir) : '';
+                if (dirName === '') {
+                  Res.fail(req, res, 400, '缺少 dir');
+                  return;
+                }
+                let r;
+                try {
+                  r = Download.deleteFiles(dirName, payload.index);
+                } catch (e) {
+                  Res.fail(req, res, 400, errText(e));
+                  return;
+                }
+                const m = Json.obj();
+                m.ok = true;
+                m.removed = r.removed;
+                m.whole = r.whole;
+                Res.json(req, res, 200, m);
+                return;
+              }
+
+          `;
+
+          patch('server/src/server.js',
+            "    if (method === 'GET' && pathname === '/stats') {",
+            ROUTES + "    if (method === 'GET' && pathname === '/stats') {",
+            '插入下载管理路由');
+
+          /* ───────────── 4. index.html ───────────── */
+          patch('web/index.html',
+            '<link rel="stylesheet" href="styles.css">',
+            '<link rel="stylesheet" href="styles.css">\n<link rel="stylesheet" href="dl-manager.css">',
+            '引入 dl-manager.css');
+
+          patch('web/index.html',
+            '<script src="app.js"></script>',
+            '<script src="app.js"></script>\n<script src="dl-manager.js"></script>',
+            '引入 dl-manager.js');
+
+          console.log('全部补丁应用成功（共 ' + step + ' 处）');
+          PATCH_JS
+          echo "--- overlay 文件 ---"
+          find overlay -type f | sort
 
       - name: 生成 Dockerfile.web（内联，免去单独上传文件）
         run: |
@@ -153,6 +1336,12 @@ jobs:
           }
           JSON
 
+          # 打补丁：下载管理面板 + 下载成品自动生成 .nfo / 封面
+          # overlay/ 需位于构建上下文（workflow 会先生成；本地构建时仓库里应已有该目录）
+          COPY overlay /tmp/overlay
+          RUN node /tmp/overlay/patch.js /app \
+           && rm -rf /tmp/overlay
+
           # 运行时需要可写的目录
           #   /downloads          剧集下载成品
           #   /data               解密缓存（stream-cache）
@@ -257,11 +1446,10 @@ jobs:
           应当看到 ${{ steps.meta.outputs.tag }}
 
           三、启动
-          compose.web.yaml 里的 image: 必须与上面这个标签完全一致，
-          然后：
-            cp .env.web.example .env.web
-            vi .env.web      # 至少填 ADMIN_TOKEN 和 HONGGUO_DOWNLOADS
-            docker compose -f compose.web.yaml --env-file .env.web up -d
+          compose.nas.yaml 里的 image: 必须与上面这个标签完全一致。
+          极空间：Docker → 项目 → 新建 → 粘贴 compose.nas.yaml → 部署。
+          注意：极空间会把 config 目录挂到项目目录下，部署前必须把
+          随包的 config.json 放进该目录，否则启动会报缺少 upstream.api_host。
 
           四、访问
             http://NAS的IP:8000
@@ -273,7 +1461,7 @@ jobs:
       - name: 上传镜像包
         uses: actions/upload-artifact@v4
         with:
-          name: hongguo-web-${{ steps.meta.outputs.version }}-amd64
+          name: ${{ steps.meta.outputs.base }}
           path: |
             ${{ steps.meta.outputs.base }}.tar
             ${{ steps.meta.outputs.base }}.tar.gz
@@ -286,7 +1474,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.rel }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               "${{ steps.meta.outputs.base }}.tar" \
