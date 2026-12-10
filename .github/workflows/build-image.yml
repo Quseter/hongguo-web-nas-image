@@ -22,7 +22,7 @@ on:
       suffix:
         description: "镜像标签后缀（改动过源码就打新后缀，避免覆盖旧镜像）"
         required: false
-        default: "nas10"
+        default: "nas12"
   push:
     branches: [main]
     paths:
@@ -45,7 +45,7 @@ jobs:
         id: meta
         run: |
           VERSION="${{ inputs.version || '1.4.0' }}"
-          SUFFIX="${{ inputs.suffix || 'nas10' }}"
+          SUFFIX="${{ inputs.suffix || 'nas12' }}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "suffix=${SUFFIX}" >> "$GITHUB_OUTPUT"
           echo "tag=hongguo-web:${VERSION}-${SUFFIX}" >> "$GITHUB_OUTPUT"
@@ -141,12 +141,23 @@ jobs:
            */
           const SEASON_SUFFIX_RE = /(?:第)?[一二三四五六七八九十百零两\d]+[季部]$|[（(](?:第)?[一二三四五六七八九十百零两\d]+[）)]$|season\d+$/i;
 
+          /**
+           * 剧名结尾的噪声标点。上游同一部剧不同季常常只差一个尾部符号
+           * （如「游戏入侵：全职高手」与「游戏入侵：全职高手-」），不剥掉就会
+           * 被当成两部剧、落进两个剧根目录。只清结尾，保留剧名中间的标点。
+           */
+          const TAIL_PUNCT_RE = /[\s._\-—–~～:：,，.。、;；!！?？…]+$/;
+
+          function stripTailPunct(v) {
+            return String(v === null || v === undefined ? '' : v).replace(TAIL_PUNCT_RE, '').trim();
+          }
+
           function rawBaseTitle(title, parsed) {
             const raw = String(title === null || title === undefined ? '' : title).trim();
-            if (!parsed.explicit) return raw;
+            if (!parsed.explicit) return stripTailPunct(raw) || raw;
             const m = SEASON_SUFFIX_RE.exec(raw);
             const base = m === null ? parsed.base : raw.slice(0, m.index);
-            return base.replace(/[：:，,。.、\s]+$/, '').trim() || raw;
+            return stripTailPunct(base) || raw;
           }
 
           /** 两位补零（季号/集号都按 01、02 … 命名）。 */
@@ -165,9 +176,8 @@ jobs:
 
           /** 剧名做文件名安全化，再剥掉首尾点与空格（Windows 下 "abc." 非法）。 */
           function safeName(title, seriesId) {
-            let name = Client.sanitize(String(title === null || title === undefined ? '' : title))
-              .replace(/^[. ]+|[. ]+$/g, '');
-            if (name === '') name = Client.sanitize(String(seriesId === null || seriesId === undefined ? '' : seriesId));
+            let name = stripTailPunct(Client.sanitize(String(title === null || title === undefined ? '' : title)));
+            if (name === '') name = stripTailPunct(Client.sanitize(String(seriesId === null || seriesId === undefined ? '' : seriesId)));
             return name === '' ? '未命名' : name;
           }
 
@@ -176,15 +186,22 @@ jobs:
            *
            * @param {object|null} meta Client.getEpisodes 的 meta
            * @param {string|number} seriesId 剧 id
+           * @param {string} titleOverride 用户在下载前确认过的剧名（可带第N季），空串表示用上游标题
+           * @param {number} seasonOverride 用户确认的季号，null/0 表示从剧名里识别
            * @returns {{base:string, season:number, explicit:boolean, seasonTitle:string,
            *            seriesDir:string, seasonDir:string}}
            */
-          function plan(meta, seriesId) {
+          function plan(meta, seriesId, titleOverride, seasonOverride) {
             const m = meta === null || meta === undefined ? {} : meta;
-            const rawTitle = s(m, 'title') || String(seriesId === null || seriesId === undefined ? '' : seriesId);
+            const override = String(titleOverride === null || titleOverride === undefined ? '' : titleOverride).trim();
+            const rawTitle = override || s(m, 'title') || String(seriesId === null || seriesId === undefined ? '' : seriesId);
             const parsed = SeasonUtil.parseSeason(rawTitle);
-            // 没写季号就当第一季；用户要求的兜底目录正是「剧名 第01季」
-            const season = parsed.explicit && parsed.season >= 1 && parsed.season <= 99 ? parsed.season : 1;
+            // 用户确认的季号优先；否则从剧名里识别；都没写就当第一季（兜底目录「剧名 第01季」）
+            let season = parsed.explicit && parsed.season >= 1 && parsed.season <= 99 ? parsed.season : 1;
+            if (seasonOverride !== null && seasonOverride !== undefined && seasonOverride !== '') {
+              const so = Number(seasonOverride);
+              if (Number.isInteger(so) && so >= 1 && so <= 99) season = so;
+            }
             const base = safeName(rawBaseTitle(rawTitle, parsed) || rawTitle, seriesId);
             const root = downloadDir();
             const seriesDir = path.join(root, base);
@@ -192,8 +209,8 @@ jobs:
             return {
               base: base,
               season: season,
-              // season.nfo 的 <title> 用非补零写法，和用户模板一致（第1季）
-              seasonTitle: base + ' 第' + season + '季',
+              // 季号统一补零两位（第01季），season.nfo 的 <title> 也用这一写法
+              seasonTitle: base + ' 第' + pad2(season) + '季',
               seriesDir: seriesDir,
               seasonDir: path.join(seriesDir, seasonDirName),
               seasonDirName: seasonDirName,
@@ -202,8 +219,10 @@ jobs:
           }
 
           /** 分集视频名：<剧名> SxxExx.mp4 */
-          function episodeName(p, index) {
-            return p.base + ' S' + pad2(p.season) + 'E' + pad2(index) + '.mp4';
+          function episodeName(p, index, offset) {
+            const o = offset === null || offset === undefined ? 0 : Number(offset);
+            const n = Number(index) + (Number.isFinite(o) ? o : 0);
+            return p.base + ' S' + pad2(p.season) + 'E' + pad2(n) + '.mp4';
           }
 
           /** 分集元数据名：与视频同名，只换扩展名。 */
@@ -320,7 +339,7 @@ jobs:
 
             let x = '<?xml version="1.0" encoding="utf-8"?>\n<season>\n';
             x += tag('plot', s(m, 'abstract'));
-            x += tag('title', '第' + p.season + '季');
+            x += tag('title', '第' + pad2(p.season) + '季');
             x += tag('premiered', premiered);
             x += tag('releasedate', premiered);
             x += tag('year', premiered === '' ? '' : premiered.slice(0, 4));
@@ -1134,8 +1153,9 @@ jobs:
             overflow: visible;
           }
 
-          /* 「筛选浏览」与发现页顶部的条件区重复，侧栏不再显示这一项 */
-          .hgs-side .tab[data-tab="browse"] { display: none; }
+          /* 「筛选浏览」与发现页顶部的条件区重复，「最新上架」由摇一摇接管随机发现，侧栏都不再显示 */
+          .hgs-side .tab[data-tab="browse"],
+          .hgs-side .tab[data-tab="latest"] { display: none; }
 
           .hgs-side .tab,
           .hgs-item {
@@ -1650,6 +1670,7 @@ jobs:
               fav: ['收藏与入库', '本机收藏的剧，以及今天刚上新的作品。'],
               dl: ['下载管理', '下载任务、已下载成品与整包合并。'],
               account: ['红果账号', '本地链路密钥与服务状态。'],
+              shake: ['摇一摇', '不想挑？把下一部交给短剧签筒。'],
             };
 
             /* 体裁：上游 /browse 的 genre 取值 ↔ 筛选面板里的显示名 */
@@ -1754,6 +1775,7 @@ jobs:
               // 数据页（下载管理 / 观看记录 / 收藏 / 账号）都做成了整页，不再弹旧弹层；
               // hg-pages.js 还没加载时（极少见）退回原来的弹层按钮，功能不丢。
               var mine = [
+                ['🎲', '摇一摇', 'shake', ''],
                 ['🔍', '搜索与下载', 'search', ''],
                 ['🕘', '观看记录', 'history', ''],
                 ['⭐', '收藏与入库', 'fav', ''],
@@ -1777,6 +1799,7 @@ jobs:
                   else if (quad[2] === 'history') clickIf('histBtn');
                   else if (quad[2] === 'fav') clickIf('favBtn');
                   else if (quad[2] === 'dl') clickIf('dlMgrBtn') || clickIf('dlBtn');
+                  else if (quad[2] === 'shake') { /* 摇一摇只有整页实现，hg-pages.js 未加载时静默 */ }
                   else clickIf('keyBtn');
                 });
                 side.appendChild(b);
@@ -3676,6 +3699,230 @@ jobs:
             gap: 8px;
           }
 
+          /* 下载前确认剧名 */
+          .hgp-name-label {
+            display: block;
+            margin: 16px 0 6px;
+            font-size: 12px;
+            color: var(--hg-fg);
+          }
+
+          .hgp-name-input {
+            display: block;
+            width: 100%;
+            box-sizing: border-box;
+            padding: 10px 12px;
+            border: 1px solid var(--hg-line);
+            border-radius: 8px;
+            background: var(--hg-bg-soft);
+            color: var(--hg-fg);
+            font: inherit;
+            font-size: 14px;
+          }
+
+          .hgp-name-input:focus {
+            outline: none;
+            border-color: var(--hg-brand);
+          }
+
+          .hgp-name-tip {
+            margin-top: 8px;
+            font-size: 11px;
+            line-height: 1.6;
+            color: var(--hg-mute);
+          }
+
+          .hgm-ops { margin-top: 18px; }
+
+          /* ================= 摇一摇（签筒） ================= */
+
+          .hgp-shake { max-width: 1100px; }
+
+          .hgp-shake-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            margin: 2px 0 16px;
+          }
+
+          .hgp-shake-tip {
+            font-size: 13px;
+            color: var(--hg-mute);
+          }
+
+          .hgp-shake-scope {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 13px;
+            color: var(--hg-dim);
+            white-space: nowrap;
+          }
+
+          .hgp-shake-scope select {
+            padding: 7px 28px 7px 11px;
+            border: 1px solid var(--hg-line);
+            border-radius: 8px;
+            background: var(--hg-bg);
+            color: var(--hg-fg);
+            font: inherit;
+            font-size: 13px;
+            cursor: pointer;
+          }
+
+          .hgp-shake-stage {
+            padding: 46px 20px 40px;
+            border: 1px solid var(--hg-line);
+            border-radius: 14px;
+            background: var(--hg-bg);
+            text-align: center;
+          }
+
+          .hgp-shake-cup {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 18px;
+          }
+
+          .hgp-shake-arrow {
+            width: 34px;
+            height: 34px;
+            border: 0;
+            border-radius: 50%;
+            background: transparent;
+            color: var(--hg-brand);
+            font-size: 28px;
+            line-height: 1;
+            cursor: pointer;
+            opacity: .75;
+          }
+
+          .hgp-shake-arrow:hover { background: var(--hg-brand-soft); opacity: 1; }
+
+          .hgp-shake-jar {
+            display: block;
+            width: 180px;
+            height: 190px;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: var(--hg-brand);
+            cursor: pointer;
+            transition: transform .18s ease;
+          }
+
+          .hgp-shake-jar:hover { transform: rotate(-4deg) translateY(-3px); }
+          .hgp-shake-jar:active { transform: rotate(5deg) scale(.97); }
+
+          .hgp-shake-svg { width: 100%; height: 100%; display: block; }
+
+          .hgp-shake-click {
+            margin-top: 12px;
+            font-size: 13px;
+            color: var(--hg-brand);
+          }
+
+          .hgp-shake-copy {
+            margin-top: 26px;
+            text-align: center;
+          }
+
+          .hgp-shake-copy h2 {
+            margin: 0 0 8px;
+            font-size: 24px;
+            font-weight: 700;
+            color: var(--hg-fg);
+          }
+
+          .hgp-shake-copy p {
+            margin: 0;
+            font-size: 14px;
+            color: var(--hg-mute);
+          }
+
+          .hgp-shake-foot {
+            margin-top: 18px;
+            text-align: center;
+            font-size: 12px;
+            color: var(--hg-mute);
+          }
+
+          /* 抽中结果卡 */
+          .hgp-shake-result {
+            display: flex;
+            gap: 24px;
+            padding: 28px;
+            border: 1px solid var(--hg-line);
+            border-radius: 14px;
+            background: var(--hg-bg);
+          }
+
+          .hgp-shake-result-cover {
+            flex: none;
+            width: 190px;
+            height: 254px;
+            border-radius: 10px;
+            overflow: hidden;
+            background: var(--hg-bg-soft);
+          }
+
+          .hgp-shake-result-cover img,
+          .hgp-shake-result-cover .ph {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--hg-mute);
+            font-size: 13px;
+          }
+
+          .hgp-shake-result-main { min-width: 0; flex: 1; }
+
+          .hgp-shake-result-badge {
+            display: inline-block;
+            padding: 4px 10px;
+            border-radius: 999px;
+            background: var(--hg-brand-soft);
+            color: var(--hg-brand);
+            font-size: 12px;
+          }
+
+          .hgp-shake-result-main h2 {
+            margin: 14px 0 8px;
+            font-size: 24px;
+            color: var(--hg-fg);
+          }
+
+          .hgp-shake-result-meta {
+            margin: 0 0 12px;
+            font-size: 13px;
+            color: var(--hg-mute);
+          }
+
+          .hgp-shake-result-abs {
+            margin: 0 0 18px;
+            font-size: 13px;
+            line-height: 1.7;
+            color: var(--hg-dim);
+          }
+
+          .hgp-shake-result-ops {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+          }
+
+          @media (max-width: 720px) {
+            .hgp-shake-head { flex-direction: column; align-items: flex-start; gap: 8px; }
+            .hgp-shake-stage { padding: 30px 14px; }
+            .hgp-shake-result { flex-direction: column; padding: 18px; }
+            .hgp-shake-result-cover { width: 100%; height: 220px; }
+          }
+
           @media (max-width: 720px) {
             .hgp-dl-stats { gap: 10px; }
             .hgp-dl-bar .hgp-dl-gap { flex-basis: 100%; height: 0; }
@@ -3803,6 +4050,7 @@ jobs:
               else if (key === 'fav') renderFav(view);
               else if (key === 'dl') renderDl(view, tab || 'tasks');
               else if (key === 'account') renderAccount(view);
+              else if (key === 'shake') renderShake(view);
               else SK.setPage('home');
             }
 
@@ -4379,8 +4627,116 @@ jobs:
                 .sort(function (a, b) { return a - b; });
             }
 
+            var CN_NUM = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+            function cnNum(s) {
+              s = String(s || '');
+              if (/^\d+$/.test(s)) return parseInt(s, 10);
+              var n = 0, d = 0;
+              for (var i = 0; i < s.length; i++) {
+                if (s[i] === '十') { n += (d || 1) * 10; d = 0; }
+                else if (s[i] === '百') { n += (d || 1) * 100; d = 0; }
+                else d = CN_NUM[s[i]] !== undefined ? CN_NUM[s[i]] : 0;
+              }
+              return n + d;
+            }
+            /** 从剧名里识别季号：第N季 / 第N部 / (N) / season N，识别不到返回 1。 */
+            function detectSeason(title) {
+              var t = String(title || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+              var m = /(?:第)?([一二三四五六七八九十百零两\d]+)[季部]|[（(](?:第)?([一二三四五六七八九十百零两\d]+)[）)]|season(\d+)$/.exec(t);
+              if (!m) return 1;
+              var v = cnNum(m[1] || m[2] || m[3]);
+              return v >= 1 && v <= 99 ? v : 1;
+            }
+
+            /** 下载前确认剧名/季号/集数偏移：决定落盘目录与分集编号。 */
+            function submitDownload() {
+              var b = bridge();
+              var d = detailCtx;
+              if (!d || !d.item) return;
+              var idxs = selectedIndexes();
+              if (!idxs.length) { b.toast('请先勾选至少一集'); return; }
+              var proposed = (d.meta && d.meta.title) || d.item.title || '';
+              showDownloadConfirm(proposed, idxs.length, function (name, season, offset) {
+                doSubmitDownload(name, season, offset);
+              });
+            }
+
+            function showDownloadConfirm(proposed, count, onOk) {
+              var old = $('hgpNameModal');
+              if (old) old.remove();
+              var wrap = el('div', 'hgm-wrap');
+              wrap.id = 'hgpNameModal';
+              var card = el('div', 'hgm-card');
+
+              var h = el('h3', 'hgm-title', '⬇ 确认下载信息');
+              card.appendChild(h);
+
+              var p = el('p', 'hgm-p');
+              p.textContent = '共 ' + count + ' 集。以下三项决定文件怎么落盘，确认后再开始下载。';
+              card.appendChild(p);
+
+              var labName = el('label', 'hgp-name-label', '1. 剧集名称');
+              var input = el('input', 'hgp-name-input');
+              input.type = 'text';
+              input.value = proposed;
+              input.maxLength = 60;
+              labName.appendChild(input);
+              card.appendChild(labName);
+
+              var labSeason = el('label', 'hgp-name-label', '2. 剧集季号');
+              var season = el('input', 'hgp-name-input');
+              season.type = 'number';
+              season.min = '1';
+              season.max = '99';
+              season.step = '1';
+              season.value = String(detectSeason(proposed));
+              labSeason.appendChild(season);
+              card.appendChild(labSeason);
+
+              var labOffset = el('label', 'hgp-name-label', '3. 剧集集数偏移');
+              var offset = el('input', 'hgp-name-input');
+              offset.type = 'number';
+              offset.min = '-999';
+              offset.max = '999';
+              offset.step = '1';
+              offset.value = '0';
+              labOffset.appendChild(offset);
+              card.appendChild(labOffset);
+
+              var tip = el('div', 'hgp-name-tip',
+                '例：名称「游戏入侵：全职高手」+ 季号 2 → 游戏入侵：全职高手/游戏入侵：全职高手 第02季/。'
+                + '偏移填 12 表示把第 1 集存成 S02E13，用于接着上一季/上一段继续编号。');
+              card.appendChild(tip);
+
+              var ops = el('div', 'hgm-ops');
+              var cancel = el('button', 'hgp-btn', '取消');
+              cancel.type = 'button';
+              var ok = el('button', 'hgp-btn primary', '确认下载');
+              ok.type = 'button';
+              cancel.addEventListener('click', function () { wrap.remove(); });
+              ok.addEventListener('click', function () {
+                var v = String(input.value || '').trim();
+                if (!v) { bridge().toast('剧集名称不能为空'); return; }
+                var sv = Number(season.value);
+                if (!Number.isInteger(sv) || sv < 1 || sv > 99) { bridge().toast('季号请填 1–99 的整数'); return; }
+                var ov = Number(offset.value);
+                if (!Number.isInteger(ov)) { bridge().toast('集数偏移请填整数'); return; }
+                wrap.remove();
+                onOk(v, sv, ov);
+              });
+              ops.appendChild(cancel);
+              ops.appendChild(ok);
+              card.appendChild(ops);
+
+              wrap.appendChild(card);
+              wrap.addEventListener('click', function (e) { if (e.target === wrap) wrap.remove(); });
+              document.body.appendChild(wrap);
+              input.focus();
+              input.select();
+            }
+
             /** /download/task 只接受连续区间：把选中的集号切成若干段，逐段启动任务。 */
-            async function submitDownload() {
+            async function doSubmitDownload(nameOverride, seasonOverride, offset) {
               var b = bridge();
               var d = detailCtx;
               if (!d || !d.item) return;
@@ -4401,6 +4757,9 @@ jobs:
                 try {
                   await callJson('/download/task', {
                     series_id: d.item.series_id, start: ranges[r][0], end: ranges[r][1],
+                    title: nameOverride || '',
+                    season: seasonOverride || 1,
+                    offset: offset || 0,
                   });
                   ok++;
                 } catch (e) {
@@ -4567,6 +4926,258 @@ jobs:
                   b.LIB.write('history', b.LIB.read('history').filter(function (x) { return String(x.sid) !== String(sid3); }));
                   renderHistory(view);
                 }
+              });
+            }
+
+            /* ================= 摇一摇（签筒随机发现） ================= */
+
+            /* 抽取范围：all = 漫剧热播榜 + AI 热播榜合并去重；另外两项单选。 */
+            var shakeSources = [
+              { id: 'all', name: '全部来源' },
+              { id: 'comic', name: '漫剧热播榜' },
+              { id: 'ai', name: 'AI热播榜' },
+            ];
+            var shakeScope = 'all';
+            var shakePool = [];        // 剔除已下载后的候选
+            var shakePicked = null;    // 当前抽中的条目
+            var shakeLastSid = '';     // 上一次抽中的 series_id，避免连续重复
+            var shakeLoading = false;
+
+            /* 剧名规范化：下载目录名经 Client.sanitize 处理过（去非法字符/空白），
+             * 这里做同样的宽松比对，命中即视为已下载，避免重复抽到同一部。 */
+            function normTitle(v) {
+              return String(v === null || v === undefined ? '' : v)
+                .normalize('NFKC').toLowerCase()
+                .replace(/[^\p{L}\p{N}]+/gu, '');
+            }
+
+            /** 读取已下载剧名集合：/download/files 的 series[].series 是剧名目录。 */
+            async function downloadedNames() {
+              var b = bridge();
+              var set = {};
+              try {
+                var j = await b.api('/download/files');
+                var rows = (j && j.series) || [];
+                rows.forEach(function (r) {
+                  var n = normTitle(r.series || r.name || r.display);
+                  if (n) set[n] = 1;
+                });
+              } catch (e) { /* 读不到就当没有已下载，不阻断抽取 */ }
+              return set;
+            }
+
+            /** 拉取候选：漫剧热播榜走 /rank?board=hot，AI 热播榜走 /browse?genre=ai_series。 */
+            async function loadShakePool() {
+              var b = bridge();
+              var jobs = [];
+              if (shakeScope === 'all' || shakeScope === 'comic') {
+                jobs.push(b.api('/rank?board=hot&limit=100').then(function (j) {
+                  return { src: '漫剧热播榜', items: (j && j.items) || [] };
+                }).catch(function () { return { src: '漫剧热播榜', items: [] }; }));
+              }
+              if (shakeScope === 'all' || shakeScope === 'ai') {
+                jobs.push(b.api('/browse?genre=ai_series&sort=hot_score&limit=100').then(function (j) {
+                  return { src: 'AI热播榜', items: (j && j.items) || [] };
+                }).catch(function () { return { src: 'AI热播榜', items: [] }; }));
+              }
+              var groups = await Promise.all(jobs);
+              var done = await downloadedNames();
+
+              var seen = {};
+              var pool = [];
+              groups.forEach(function (g) {
+                (g.items || []).forEach(function (it) {
+                  var sid = String(it.series_id || '');
+                  var title = String(it.title || '');
+                  var n = normTitle(title);
+                  if (sid === '' || n === '') return;
+                  if (done[n]) return;                 // 已下载，剔除
+                  if (seen[sid]) return;               // 两榜重复，去重
+                  seen[sid] = 1;
+                  pool.push({
+                    series_id: sid,
+                    title: title,
+                    cover: it.cover || '',
+                    source: g.src,
+                    episodes: Number(it.episode_cnt) || 0,
+                    abstract: String(it.abstract || '').slice(0, 80),
+                  });
+                });
+              });
+              return pool;
+            }
+
+            function shufflePick(pool, avoidSid) {
+              if (!pool.length) return null;
+              var candidates = pool;
+              // 候选多于 1 部时，先排除上一次抽中的
+              if (pool.length > 1 && avoidSid) {
+                var rest = pool.filter(function (x) { return String(x.series_id) !== String(avoidSid); });
+                if (rest.length) candidates = rest;
+              }
+              return candidates[Math.floor(Math.random() * candidates.length)];
+            }
+
+            function shakeIntroHtml() {
+              return ''
+                + '<div class="hgp-shake-head">'
+                + '  <span class="hgp-shake-tip">不想挑？把下一部交给短剧签筒。</span>'
+                + '  <label class="hgp-shake-scope">抽取范围 '
+                + '    <select id="hgpShakeScope">'
+                + shakeSources.map(function (s) {
+                  return '<option value="' + s.id + '"' + (s.id === shakeScope ? ' selected' : '') + '>' + s.name + '</option>';
+                }).join('')
+                + '    </select>'
+                + '  </label>'
+                + '</div>'
+                + '<div class="hgp-shake-stage" id="hgpShakeStage">'
+                + '  <div class="hgp-shake-cup">'
+                + '    <button type="button" class="hgp-shake-arrow" id="hgpShakePrev" aria-label="上一部">‹</button>'
+                + '    <button type="button" class="hgp-shake-jar" id="hgpShakeJar" aria-label="摇一摇">'
+                + '      <svg viewBox="0 0 180 190" class="hgp-shake-svg" aria-hidden="true">'
+                + '        <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+                + '          <path d="M62 78 L50 30" /><path d="M78 78 L70 16" />'
+                + '          <path d="M99 78 L104 20" /><path d="M120 78 L134 34" />'
+                + '          <path d="M50 74 L130 74 L124 158 Q122 170 108 170 L72 170 Q58 170 56 158 Z" />'
+                + '          <path d="M50 74 L130 74" />'
+                + '          <path d="M60 150 L120 150" opacity=".55" />'
+                + '        </g>'
+                + '        <rect x="72" y="98" width="36" height="36" rx="9" fill="currentColor" />'
+                + '        <path d="M85 107 L85 125 L101 116 Z" fill="#fff" />'
+                + '      </svg>'
+                + '    </button>'
+                + '    <button type="button" class="hgp-shake-arrow" id="hgpShakeNext" aria-label="下一部">›</button>'
+                + '  </div>'
+                + '  <div class="hgp-shake-click">点一下，摇出下一部</div>'
+                + '  <div class="hgp-shake-copy">'
+                + '    <h2>今晚，看点意料之外的</h2>'
+                + '    <p>签一部真实短剧，喜欢就开看。</p>'
+                + '  </div>'
+                + '</div>';
+            }
+
+            function shakeResultHtml(item) {
+              return ''
+                + '<div class="hgp-shake-head">'
+                + '  <span class="hgp-shake-tip">不想挑？把下一部交给短剧签筒。</span>'
+                + '  <label class="hgp-shake-scope">抽取范围 '
+                + '    <select id="hgpShakeScope">'
+                + shakeSources.map(function (s) {
+                  return '<option value="' + s.id + '"' + (s.id === shakeScope ? ' selected' : '') + '>' + s.name + '</option>';
+                }).join('')
+                + '    </select>'
+                + '  </label>'
+                + '</div>'
+                + '<div class="hgp-shake-result" id="hgpShakeResult">'
+                + '  <div class="hgp-shake-result-cover">' + coverHtml(item.cover, item.title) + '</div>'
+                + '  <div class="hgp-shake-result-main">'
+                + '    <span class="hgp-shake-result-badge">抽中了 · ' + esc(item.source) + '</span>'
+                + '    <h2>' + esc(item.title) + '</h2>'
+                + '    <p class="hgp-shake-result-meta">红果 · 共 ' + item.episodes + ' 集</p>'
+                + (item.abstract ? '<p class="hgp-shake-result-abs">' + esc(item.abstract) + '</p>' : '')
+                + '    <div class="hgp-shake-result-ops">'
+                + '      <button type="button" class="hgs-btn primary" id="hgpShakePlay">▶ 就这部，开看</button>'
+                + '      <button type="button" class="hgs-btn" id="hgpShakeAgain">再摇一次</button>'
+                + '    </div>'
+                + '  </div>'
+                + '</div>'
+                + '<div class="hgp-shake-foot">签筒已装好 ' + shakePool.length + ' 部，不会连续抽到同一部</div>';
+            }
+
+            function bindShake() {
+              var sel = $('hgpShakeScope');
+              if (sel) sel.addEventListener('change', function () {
+                shakeScope = sel.value;
+                shakePicked = null;
+                renderShake($('view'));
+              });
+
+              var jar = $('hgpShakeJar');
+              if (jar) jar.addEventListener('click', function () {
+                if (shakeLoading) { bridge().toast('正在装签，稍等一下'); return; }
+                shakePicked = shufflePick(shakePool, shakeLastSid);
+                if (!shakePicked) { bridge().toast('签筒是空的，换个抽取范围试试'); return; }
+                shakeLastSid = String(shakePicked.series_id);
+                renderShake($('view'));
+              });
+
+              var prev = $('hgpShakePrev');
+              if (prev) prev.addEventListener('click', function () { shakeStep(-1); });
+              var next = $('hgpShakeNext');
+              if (next) next.addEventListener('click', function () { shakeStep(1); });
+              var again = $('hgpShakeAgain');
+              if (again) again.addEventListener('click', function () {
+                shakePicked = shufflePick(shakePool, shakeLastSid);
+                if (!shakePicked) { bridge().toast('签筒是空的'); return; }
+                shakeLastSid = String(shakePicked.series_id);
+                renderShake($('view'));
+              });
+              var play = $('hgpShakePlay');
+              if (play) play.addEventListener('click', async function () {
+                if (!shakePicked) return;
+                var b = bridge();
+                var pClose = $('pClose');
+                var player = $('player');
+                if (player && !player.hidden && pClose) pClose.click();
+                try {
+                  await b.openSeries(shakePicked.series_id, shakePicked.title, {});
+                } catch (e) {
+                  b.toast('打开播放失败：' + ((e && e.message) || e));
+                }
+              });
+            }
+
+            /** 左右箭头：在候选池里按当前抽中项的位置前后移动一部。 */
+            function shakeStep(delta) {
+              if (!shakePool.length) return;
+              var idx = -1;
+              if (shakePicked) {
+                for (var i = 0; i < shakePool.length; i++) {
+                  if (String(shakePool[i].series_id) === String(shakePicked.series_id)) { idx = i; break; }
+                }
+              }
+              var next = idx < 0
+                ? (delta > 0 ? 0 : shakePool.length - 1)
+                : (idx + delta + shakePool.length) % shakePool.length;
+              shakePicked = shakePool[next];
+              shakeLastSid = String(shakePicked.series_id);
+              renderShake($('view'));
+            }
+
+            function renderShake(view) {
+              SK.setPage('shake');
+              current = 'shake';
+              SK.clearOps();
+
+              if (shakePicked) {
+                view.innerHTML = '<div class="hgp hgp-shake">' + shakeResultHtml(shakePicked) + '</div>';
+                bindShake();
+                return;
+              }
+
+              view.innerHTML = '<div class="hgp hgp-shake">' + shakeIntroHtml()
+                + '<div class="hgp-shake-foot" id="hgpShakeFoot">'
+                + (shakeLoading ? '正在装签…' : ('签筒已装好 ' + shakePool.length + ' 部，不会连续抽到同一部'))
+                + '</div></div>';
+              bindShake();
+
+              if (shakePool.length || shakeLoading) return;
+              shakeLoading = true;
+              var foot = $('hgpShakeFoot');
+              if (foot) foot.textContent = '正在装签：拉取漫剧热播榜与 AI 热播榜…';
+              loadShakePool().then(function (pool) {
+                shakePool = pool;
+                shakeLoading = false;
+                if (current !== 'shake') return;
+                var f = $('hgpShakeFoot');
+                if (f) f.textContent = pool.length
+                  ? ('签筒已装好 ' + pool.length + ' 部，不会连续抽到同一部')
+                  : '签筒是空的：榜单里没有可抽的剧，或都已下载';
+              }).catch(function (e) {
+                shakeLoading = false;
+                if (current !== 'shake') return;
+                var f = $('hgpShakeFoot');
+                if (f) f.textContent = '装签失败：' + ((e && e.message) || String(e));
               });
             }
 
@@ -5682,14 +6293,29 @@ jobs:
             + "    cancelled: false,  // 用户取消标记\n",
             '任务对象补 plan / seriesDir / s1 / meta / cancelled');
 
-          // 2.3 任务开始时写剧集级 nfo
+          // 2.3 任务开始时写剧集级 nfo（支持下载前确认：剧名 / 季号 / 集数偏移）
+          patch(DL,
+            "async function start(seriesId, startEp, endEp) {\n"
+            + "  const sid = String(seriesId === null || seriesId === undefined ? '' : seriesId).trim();",
+            "async function start(seriesId, startEp, endEp, confirm) {\n"
+            + "  const sid = String(seriesId === null || seriesId === undefined ? '' : seriesId).trim();",
+            'start 支持下载前确认剧名/季号/偏移');
+
           patch(DL,
             "  const title = Json.optStr(meta === null ? null : meta.title, '');\n"
             + "  const t = createTask(sid, title === '' ? sid : title, sel);\n",
             "  const title = Json.optStr(meta === null ? null : meta.title, '');\n"
-            + "  const t = createTask(sid, title === '' ? sid : title, sel);\n"
-            + "  // 季目录：剧名里带第N季就用N，否则第 01 季\n"
-            + "  t.plan = Nfo.plan(meta, sid);\n"
+            + "  // 用户确认过的值优先：同一部剧不同季只要剧名一致就能并进同一个剧根目录\n"
+            + "  const cf = confirm === null || confirm === undefined ? {} : confirm;\n"
+            + "  const nameOverride = cf.title === undefined || cf.title === null ? '' : String(cf.title).trim();\n"
+            + "  const seasonOverride = cf.season === undefined || cf.season === null ? '' : cf.season;\n"
+            + "  let epOffset = Number(cf.offset);\n"
+            + "  if (!Number.isFinite(epOffset)) epOffset = 0;\n"
+            + "  epOffset = Math.max(-999, Math.min(999, Math.trunc(epOffset)));\n"
+            + "  const t = createTask(sid, nameOverride === '' ? (title === '' ? sid : title) : nameOverride, sel);\n"
+            + "  t.epOffset = epOffset;\n"
+            + "  // 季目录：用户确认的季号 > 剧名里的第N季 > 默认第 01 季\n"
+            + "  t.plan = Nfo.plan(meta, sid, nameOverride, seasonOverride);\n"
             + "  t.dir = t.plan.seasonDir;\n"
             + "  t.seriesDir = t.plan.seriesDir;\n"
             + "  t.meta = meta;\n"
@@ -5711,11 +6337,11 @@ jobs:
             + "  }\n",
             '任务开始时写 tvshow.nfo / season.nfo');
 
-          // 2.4 分集文件名改成「剧名 SxxExx.mp4」
+          // 2.4 分集文件名改成「剧名 SxxExx.mp4」，应用用户确认的集数偏移
           patch(DL,
             "      const dest = path.join(t.dir, '第' + idx + '集.mp4');",
-            "      const dest = path.join(t.dir, Nfo.episodeName(t.plan, idx));",
-            '分集文件名改 SxxExx');
+            "      const dest = path.join(t.dir, Nfo.episodeName(t.plan, idx, t.epOffset));",
+            '分集文件名改 SxxExx + 集数偏移');
 
           // 2.5 不再写单集 nfo（只保留 tvshow.nfo / season.nfo）
           patch(DL,
@@ -6261,6 +6887,17 @@ jobs:
             "    if (method === 'GET' && pathname === '/stats') {",
             ROUTES + "    if (method === 'GET' && pathname === '/stats') {",
             '插入下载管理路由');
+
+          // 下载前确认：/download/task 接受可选的 title / season / offset 字段
+          patch('server/src/server.js',
+            "          t = await Download.start(sid, startEp, endEp);",
+            "          const confirm = {\n"
+            + "            title: payload.title === undefined || payload.title === null ? '' : String(payload.title).trim(),\n"
+            + "            season: payload.season === undefined || payload.season === null ? '' : payload.season,\n"
+            + "            offset: payload.offset === undefined || payload.offset === null ? 0 : payload.offset,\n"
+            + "          };\n"
+            + "          t = await Download.start(sid, startEp, endEp, confirm);",
+            '下载任务支持确认剧名/季号/集数偏移');
 
           /* ───────────── 4. index.html ───────────── */
           patch('web/index.html',
