@@ -2242,12 +2242,14 @@ jobs:
            * 为什么是异步任务而不是同步返回：整剧合并动辄几百 MB 到几 GB，
            * NAS 上可能要几十秒到几分钟，同步等会撞上反向代理 / 浏览器超时。
            *
-           * 输出：<下载根>/<剧名>/<剧名 第NN季>/<剧名 第NN季> 全N集.mp4
-           *   放在季目录内而不是另起目录 —— 媒体库扫季目录时能直接看到；
-           *   文件名不含 SxxExx，因此不会被 scanFiles 当成分集重复统计。
+           * 输出：<下载根>/<剧名>/<剧名 S01E季号.mp4
+           *   放在**剧根目录**（与季目录、tvshow.nfo 并列），不放在季目录内；
+           *   文件名固定 S 段为 01、E 段为季号（两位补零），如第 2 季 → 「剧名 S01E02.mp4」。
+           *   这样一部剧的每一季合并后就是剧根下的一个文件，媒体库按 S01E季号 收成一个"季"。
+           *   剧根目录在 scanFiles 里只扫季子目录，不会把这里的合并文件当成分集重复统计。
            *
            * 目录名：接受「剧名」或「剧名/剧名 第NN季」两级相对路径，拒绝一切越界写法。
-           *   旧镜像下载的「剧名/第N集.mp4」同样能合并。
+           *   旧镜像下载的「剧名/第N集.mp4」同样能合并（此时季号按 01 处理）。
            *
            * delete_after：仅在合并成功后删除本次参与合并的分集（mp4 + 同名 nfo），
            *   失败 / 取消 / 输出不存在时一律不删。默认 false。
@@ -2259,6 +2261,7 @@ jobs:
 
           const Config = require('../util/config');
           const Log = require('../util/log');
+          const SeasonUtil = require('../util/season');
           const { errMsg } = require('../util/common');
 
           /** 仓库根目录（本文件位于 <root>/server/src/service）。 */
@@ -2273,19 +2276,103 @@ jobs:
             return Number(m[1] || m[2]);
           }
 
+          /**
+           * 从剧目录名拆出「剧名」和「季号」。
+           * 目录可能是「剧名」或「剧名/剧名 第NN季」；季号优先取季目录名里的第NN季，
+           * 没有就从剧名本身解析，再没有按第 1 季。
+           * 返回 {series, season}，series 为剧根目录下的文件夹名。
+           */
+          function parseSeriesDir(dirName) {
+            const parts = String(dirName === null || dirName === undefined ? '' : dirName)
+              .replace(/\\/g, '/').split('/').filter((p) => p !== '');
+            const series = parts.length > 1 ? parts[0] : (parts[0] || '剧集');
+            const seasonDir = parts.length > 1 ? parts[1] : (parts[0] || '');
+            let season = 1;
+            const parsed = SeasonUtil.parseSeason(seasonDir);
+            if (parsed && parsed.explicit && parsed.season >= 1) season = parsed.season;
+            return { series: series, season: season };
+          }
+
+          /** 合并输出文件名：<剧名> S01E<季号>.mp4，季号两位补零。 */
+          function mergedFileName(dirName) {
+            const info = parseSeriesDir(dirName);
+            return info.series + ' S01E' + String(info.season).padStart(2, '0') + '.mp4';
+          }
+
+          /**
+           * 合并输出所在目录 = 剧根目录（不是季目录）。
+           * dirName 两级「剧名/剧名 第NN季」时，季目录的上一级即剧根；
+           * 一级「剧名」旧结构时，它本身就是剧根。
+           */
+          function seriesRootDir(dirName, seasonDir) {
+            const parts = String(dirName === null || dirName === undefined ? '' : dirName)
+              .replace(/\\/g, '/').split('/').filter((p) => p !== '');
+            return parts.length > 1 ? path.dirname(seasonDir) : seasonDir;
+          }
+
           /** 合并任务表：id -> task。仅内存，重启即丢（成品文件在磁盘上，不受影响）。 */
           const TASKS = new Map();
           const TASK_KEEP = 30;
           let seq = 0;
 
-          /** ffmpeg 可执行文件：环境变量 HG_FFMPEG > PATH 里的 ffmpeg。 */
+          /** 已探测成功的 ffmpeg 路径；probe() 里填充，execFfmpeg 优先用它。 */
+          let ffmpegResolved = '';
+          let ffprobeResolved = '';
+
+          /** ffmpeg 可执行文件：环境变量 HG_FFMPEG > 探测到的路径 > PATH 里的 ffmpeg。 */
           function ffmpegBin() {
-            return process.env.HG_FFMPEG || 'ffmpeg';
+            return process.env.HG_FFMPEG || ffmpegResolved || 'ffmpeg';
           }
 
           /** ffprobe 可执行文件：hq 模式检查实际分辨率用；没有也能用其它模式。 */
           function ffprobeBin() {
-            return process.env.HG_FFPROBE || 'ffprobe';
+            return process.env.HG_FFPROBE || ffprobeResolved || 'ffprobe';
+          }
+
+          /**
+           * 探测候选命令：显式环境变量 > PATH > Alpine/常见发行版的绝对路径。
+           * 容器里 PATH 偶尔会被精简，导致 `ffmpeg -version` 找不到，但 /usr/bin/ffmpeg 其实存在。
+           */
+          function ffmpegCandidates() {
+            const out = [];
+            const push = (x) => { if (x && out.indexOf(x) < 0) out.push(x); };
+            push(process.env.HG_FFMPEG);
+            push('ffmpeg');
+            push('/usr/bin/ffmpeg');
+            push('/usr/local/bin/ffmpeg');
+            return out;
+          }
+          function ffprobeCandidates() {
+            const out = [];
+            const push = (x) => { if (x && out.indexOf(x) < 0) out.push(x); };
+            push(process.env.HG_FFPROBE);
+            push('ffprobe');
+            push('/usr/bin/ffprobe');
+            push('/usr/local/bin/ffprobe');
+            return out;
+          }
+
+          /** 跑一次 `bin -version`，返回 {ok, version, error}。 */
+          function runVersion(bin) {
+            return new Promise((resolve) => {
+              let out = '';
+              let child;
+              try {
+                child = spawn(bin, ['-version'], { windowsHide: true });
+              } catch (e) {
+                resolve({ ok: false, version: '', error: errMsg(e) });
+                return;
+              }
+              let settled = false;
+              const done = (r) => { if (!settled) { settled = true; resolve(r); } };
+              child.stdout.on('data', (c) => { out += String(c); });
+              child.on('error', (e) => done({ ok: false, version: '', error: errMsg(e) }));
+              child.on('close', (code) => {
+                if (code !== 0) { done({ ok: false, version: '', error: bin + ' 退出码 ' + code }); return; }
+                const first = out.split('\n')[0] || '';
+                done({ ok: true, version: first.replace(/^ffmpeg version /, '').split(' ')[0] || first });
+              });
+            });
           }
 
           /** 支持的合并模式；未知值一律退回 smart。 */
@@ -2300,46 +2387,30 @@ jobs:
             return path.isAbsolute(d) ? path.resolve(d) : path.resolve(ROOT, d);
           }
 
-          /** 探测 ffmpeg 是否可用，返回 {ok, version, modes, ffprobe}。 */
-          function probe() {
-            return new Promise((resolve) => {
-              let out = '';
-              let child;
-              try {
-                child = spawn(ffmpegBin(), ['-version'], { windowsHide: true });
-              } catch (e) {
-                resolve({ ok: false, version: '', modes: MODES.slice(), ffprobe: false, error: errMsg(e) });
-                return;
-              }
-              child.stdout.on('data', (c) => { out += String(c); });
-              child.on('error', (e) => resolve({ ok: false, version: '', modes: MODES.slice(), ffprobe: false, error: errMsg(e) }));
-              child.on('close', (code) => {
-                if (code !== 0) {
-                  resolve({ ok: false, version: '', modes: MODES.slice(), ffprobe: false, error: 'ffmpeg 退出码 ' + code });
-                  return;
-                }
-                const first = out.split('\n')[0] || '';
-                // ffprobe 单独探测：hq 模式要读每集实际分辨率，缺它只禁用 hq
-                let pp = null;
-                try { pp = spawn(ffprobeBin(), ['-version'], { windowsHide: true }); } catch (e) { pp = null; }
-                if (pp === null) {
-                  resolve({ ok: true, version: first.replace(/^ffmpeg version /, '').split(' ')[0] || first,
-                    modes: MODES.slice(), ffprobe: false, error: '' });
-                  return;
-                }
-                let done = false;
-                pp.on('error', () => {
-                  if (done) return; done = true;
-                  resolve({ ok: true, version: first.replace(/^ffmpeg version /, '').split(' ')[0] || first,
-                    modes: MODES.slice(), ffprobe: false, error: '' });
-                });
-                pp.on('close', (c2) => {
-                  if (done) return; done = true;
-                  resolve({ ok: true, version: first.replace(/^ffmpeg version /, '').split(' ')[0] || first,
-                    modes: MODES.slice(), ffprobe: c2 === 0, error: '' });
-                });
-              });
-            });
+          /**
+           * 探测 ffmpeg 是否可用，返回 {ok, version, modes, ffprobe}。
+           * 依次尝试 HG_FFMPEG / PATH / 常见绝对路径；ffprobe 单独探测，缺它只禁用 hq 模式。
+           */
+          async function probe() {
+            let ff = null;
+            let lastErr = '';
+            for (const bin of ffmpegCandidates()) {
+              const r = await runVersion(bin);
+              if (r.ok) { ff = r; ffmpegResolved = bin; break; }
+              lastErr = r.error;
+            }
+            if (ff === null) {
+              return { ok: false, version: '', modes: MODES.slice(), ffprobe: false,
+                error: lastErr ? ('尝试 ffmpeg 均失败：' + lastErr) : '未找到 ffmpeg' };
+            }
+
+            // ffprobe 单独探测：hq 模式要读每集实际分辨率，缺它只禁用 hq
+            let hasProbe = false;
+            for (const bin of ffprobeCandidates()) {
+              const r = await runVersion(bin);
+              if (r.ok) { hasProbe = true; ffprobeResolved = bin; break; }
+            }
+            return { ok: true, version: ff.version, modes: MODES.slice(), ffprobe: hasProbe, error: '' };
           }
 
           /**
@@ -2480,8 +2551,9 @@ jobs:
 
             // 集号必须连续？不一定 —— 中间缺集时合并出来的片子会跳集，
             // 但这是用户明确选择的结果（只选了已下载的），不拦，只在任务里记下实际集号。
-            const outName = path.basename(info.name.replace(/\\/g, '/')) + ' 全' + picked.length + '集.mp4';
-            const out = path.join(info.dir, outName);
+            // 输出放剧根目录，命名 <剧名> S01E<季号>.mp4（季号来自季目录名，两位补零）。
+            const outName = mergedFileName(dirName);
+            const out = path.join(seriesRootDir(dirName, info.dir), outName);
 
             // 同一目录同时只允许一个合并：并发写同一个输出文件会互相踩
             for (const t of TASKS.values()) {
@@ -5626,7 +5698,8 @@ jobs:
               var box = $('hgpDlBox');
               if (!box) return;
               try {
-                if (dlProbe === null) {
+                // 失败结果不缓存：下次进下载页会重新探测，避免临时故障后一直误报"未安装"
+                if (dlProbe === null || dlProbe.ok === false) {
                   try { dlProbe = await bridge().api('/download/merge/probe'); }
                   catch (e) { dlProbe = { ok: false, ffprobe: false, error: String(e) }; }
                 }
@@ -5780,7 +5853,8 @@ jobs:
                 return;
               }
               if (!dlProbe || !dlProbe.ok) {
-                bridge().toast('当前镜像未安装 ffmpeg，无法合并');
+                var why = (dlProbe && dlProbe.error) ? ('：' + dlProbe.error) : '';
+                bridge().toast('ffmpeg 不可用，无法合并' + why + '（可在下载管理「更多 → 重新检测 ffmpeg」里查看具体原因）');
                 return;
               }
               var b = bridge();
