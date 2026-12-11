@@ -2315,6 +2315,14 @@ jobs:
           const TASK_KEEP = 30;
           let seq = 0;
 
+          /**
+           * 串行合并队列：ffmpeg 合并是 CPU/IO 密集活，多个剧同时跑会把 NAS 拖垮，
+           * 所以一次只跑一个，其余按入队顺序（= 用户勾选顺序）排队。
+           * QUEUE 里是等待中的 task；activeTask 是当前正在跑的 task。
+           */
+          const QUEUE = [];
+          let activeTask = null;
+
           /** 已探测成功的 ffmpeg 路径；probe() 里填充，execFfmpeg 优先用它。 */
           let ffmpegResolved = '';
           let ffprobeResolved = '';
@@ -2489,7 +2497,9 @@ jobs:
               dir: t.dir,
               out: t.out,
               out_name: path.basename(t.out),
-              status: t.status,          // running | done | failed
+              status: t.status,          // queued | running | done | failed
+              queue_pos: t.status === 'queued' ? (QUEUE.indexOf(t) + 1) : 0,
+              batch: t.batch || '',      // 同一批任务的批次号
               mode: t.mode,              // smart | fast | hq | compat
               delete_after: !!t.deleteAfter,
               count: t.count,
@@ -2506,7 +2516,14 @@ jobs:
           function list() {
             const out = [];
             for (const t of TASKS.values()) out.push(t);
-            out.sort((a, b) => b.startedAt - a.startedAt);
+            // 正在跑的排最前；排队中的按入队顺序（QUEUE 里的先后）；其余按开始时间倒序。
+            const rank = (t) => t.status === 'running' ? 0 : (t.status === 'queued' ? 1 : 2);
+            out.sort((a, b) => {
+              const ra = rank(a), rb = rank(b);
+              if (ra !== rb) return ra - rb;
+              if (ra === 1) return QUEUE.indexOf(a) - QUEUE.indexOf(b);
+              return b.startedAt - a.startedAt;
+            });
             return out.map(snapshot);
           }
 
@@ -2520,20 +2537,20 @@ jobs:
             if (TASKS.size <= TASK_KEEP) return;
             const ended = list()
               .map((s) => TASKS.get(s.id))
-              .filter((t) => t && t.status !== 'running')
+              .filter((t) => t && t.status !== 'running' && t.status !== 'queued')
               .sort((a, b) => a.startedAt - b.startedAt);
             while (TASKS.size > TASK_KEEP && ended.length) TASKS.delete(ended.shift().id);
           }
 
           /**
-           * 发起一次合并。
+           * 建一个合并任务并入队（不立即跑）。串行执行由 pump() 保证。
            *
            * @param {string} dirName 剧目录名
            * @param {Array<number>|null} indexes 要合并的集号；省略则合并该剧全部已下载分集
-           * @param {object|null} options {mode?: smart|fast|hq|compat, delete_after?: boolean}
-           * @returns {object} 任务快照
+           * @param {object|null} options {mode?, delete_after?, batch?}
+           * @returns {object} task（内部对象）
            */
-          function start(dirName, indexes, options) {
+          function enqueue(dirName, indexes, options) {
             const opt = options && typeof options === 'object' ? options : {};
             const mode = normMode(opt.mode);
             const deleteAfter = opt.delete_after === true;
@@ -2555,9 +2572,11 @@ jobs:
             const outName = mergedFileName(dirName);
             const out = path.join(seriesRootDir(dirName, info.dir), outName);
 
-            // 同一目录同时只允许一个合并：并发写同一个输出文件会互相踩
+            // 同一目录只允许一个未结束的任务：并发写同一个输出文件会互相踩
             for (const t of TASKS.values()) {
-              if (t.status === 'running' && t.dir === info.name) throw new Error('该剧已有合并任务在进行');
+              if ((t.status === 'running' || t.status === 'queued') && t.dir === info.name) {
+                throw new Error('该剧已有合并任务在进行或排队');
+              }
             }
 
             const id = 'm' + (++seq) + '-' + Date.now().toString(36);
@@ -2565,9 +2584,10 @@ jobs:
               id: id,
               dir: info.name,
               out: out,
-              status: 'running',
+              status: 'queued',
               mode: mode,
               deleteAfter: deleteAfter,
+              batch: typeof opt.batch === 'string' ? opt.batch : '',
               attempt: '',
               count: picked.length,
               indexes: picked.map((e) => e.index),
@@ -2579,9 +2599,58 @@ jobs:
             };
             TASKS.set(id, task);
             prune();
+            QUEUE.push(task);
+            return task;
+          }
 
-            run(task);
+          /** 队列泵：同一时刻只跑一个任务，前一个结束后由 finish() 再调本函数拉起下一个。 */
+          function pump() {
+            if (activeTask !== null) return;
+            while (QUEUE.length) {
+              const t = QUEUE.shift();
+              if (t.status !== 'queued') continue;   // 被外部取消的跳过
+              activeTask = t;
+              t.status = 'running';
+              t.startedAt = Date.now();
+              // run() 全程内部消化异常并自行调 finish()，这里兜底 catch 防止泵卡死。
+              run(t).catch((e) => finish(t, false, '合并异常：' + errMsg(e)));
+              return;
+            }
+          }
+
+          /**
+           * 发起一次合并（单剧，保持旧调用兼容）。
+           * @returns {object} 任务快照
+           */
+          function start(dirName, indexes, options) {
+            const task = enqueue(dirName, indexes, options);
+            pump();
             return snapshot(task);
+          }
+
+          /**
+           * 批量合并：按 dirs 数组顺序全部入队，串行执行。
+           * 任何一个剧失败（目录不存在/不足两集/重复）都记成 errors，不影响其它剧入队。
+           * @param {Array<string>} dirs 剧目录名数组（顺序即合并顺序）
+           * @param {object|null} options {mode?, delete_after?}
+           * @returns {{tasks:Array, errors:Array<string>}}
+           */
+          function startBatch(dirs, options) {
+            if (!Array.isArray(dirs) || dirs.length === 0) throw new Error('没有选择要合并的剧');
+            const batch = 'b' + (++seq) + '-' + Date.now().toString(36);
+            const opt = Object.assign({}, options || {}, { batch: batch });
+            const created = [];
+            const errors = [];
+            for (const d of dirs) {
+              try {
+                created.push(enqueue(String(d), null, opt));
+              } catch (e) {
+                errors.push(String(d) + '：' + errMsg(e));
+              }
+            }
+            if (!created.length) throw new Error(errors.join('；') || '全部剧目入队失败');
+            pump();
+            return { tasks: created.map(snapshot), errors: errors };
           }
 
           /** ffmpeg 参数：copy 无损 / compat 转码。 */
@@ -2707,6 +2776,10 @@ jobs:
 
             Log.info('合并' + (ok ? '完成' : '失败') + '：' + path.basename(task.out)
               + (ok ? '（' + task.count + ' 集）' : ' —— ' + error));
+
+            // 释放执行位并拉起下一个（串行）。用 setImmediate 避免在 finish 调用栈里递归启动。
+            if (activeTask === task) activeTask = null;
+            setImmediate(pump);
           }
 
           module.exports = {
@@ -2714,6 +2787,7 @@ jobs:
             downloadDir,
             listEpisodes,
             start,
+            startBatch,
             list,
             get,
             MODES,
@@ -3821,6 +3895,111 @@ jobs:
           }
 
           .hgm-ops { margin-top: 18px; }
+
+          /* 多选合并：加宽弹窗 + 双栏（剧集勾选 / 合并队列） */
+          .hgm-card.hgm-wide { width: min(760px, 100%); }
+
+          .hgm-body {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 14px;
+            margin: 4px 0 16px;
+          }
+
+          .hgm-pane {
+            min-width: 0;
+            border: 1px solid var(--hg-line);
+            border-radius: 10px;
+            background: var(--hg-bg-soft);
+            padding: 10px 12px;
+          }
+
+          .hgm-pane-title {
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--hg-fg);
+            margin-bottom: 8px;
+          }
+
+          .hgm-slist {
+            max-height: 260px;
+            overflow-y: auto;
+            margin: 0 -4px;
+            padding: 0 4px;
+          }
+
+          .hgm-srow {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 4px;
+            border-bottom: 1px solid var(--hg-line);
+            font-size: 13px;
+            color: var(--hg-fg);
+            cursor: pointer;
+          }
+          .hgm-srow:last-child { border-bottom: 0; }
+          .hgm-srow:hover { background: var(--hg-brand-soft); }
+          .hgm-srow input { accent-color: var(--hg-brand); margin: 0; flex: none; }
+
+          .hgm-sname {
+            flex: 1 1 auto;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+          }
+
+          .hgm-scount { flex: none; font-size: 11px; color: var(--hg-mute); }
+
+          .hgm-quick {
+            display: flex;
+            gap: 8px;
+            margin-top: 10px;
+          }
+
+          .hgm-queue {
+            max-height: 260px;
+            overflow-y: auto;
+            min-height: 48px;
+          }
+
+          .hgm-qempty {
+            font-size: 12px;
+            color: var(--hg-mute);
+            padding: 12px 2px;
+          }
+
+          .hgm-qrow {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 4px;
+            border-bottom: 1px solid var(--hg-line);
+            font-size: 13px;
+            color: var(--hg-fg);
+          }
+          .hgm-qrow:last-child { border-bottom: 0; }
+
+          .hgm-qno { flex: none; color: var(--hg-brand); font-weight: 600; min-width: 20px; }
+
+          .hgm-qname {
+            flex: 1 1 auto;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+          }
+
+          .hgm-qacts { flex: none; display: inline-flex; gap: 4px; }
+          .hgm-qacts .hgp-ic { width: 24px; height: 24px; line-height: 22px; }
+
+          /* 排队中徽标 */
+          .hgp-badge.wait { color: #b06f00; background: rgba(255, 170, 0, .12); }
+
+          @media (max-width: 640px) {
+            .hgm-body { grid-template-columns: 1fr; }
+          }
 
           /* ================= 摇一摇（签筒） ================= */
 
@@ -5433,11 +5612,11 @@ jobs:
                 + '    <button type="button" class="hgp-btn" id="hgpDlMore">更多操作 ▾</button>'
                 + '    <span class="hgp-dl-gap"></span>'
                 + '    <select class="hgs-select" id="hgpDlSeries"><option value="">选择剧名（全部）</option></select>'
-                + '    <button type="button" class="hgp-btn" id="hgpDlMerge">▤ 合并整部剧</button>'
+                + '    <button type="button" class="hgp-btn" id="hgpDlMerge">▤ 合并整部剧（多选）</button>'
                 + '    <span class="hgp-dl-gap"></span>'
                 + '    <button type="button" class="hgp-btn primary" id="hgpDlAdd">⊞ 添加下载</button>'
                 + '  </div>'
-                + '  <div class="hgp-dl-hint">选择剧名后点「合并整部剧」，导出该剧全部已下载分集，无需勾选任务。</div>'
+                + '  <div class="hgp-dl-hint">点「合并整部剧（多选）」勾选多部剧并调整顺序，按队列依次合并，每部各输出一个 mp4。</div>'
                 + '  <div class="hgp-dl-settings" id="hgpDlSettings">'
                 + '    <span class="hgp-lab">下载节流</span>'
                 + '    <label class="hgp-dl-opt"><input type="radio" name="hgpDlMode" value="seq" checked> 顺序下载</label>'
@@ -5844,69 +6023,157 @@ jobs:
 
             /* ---------- 合并弹窗（截图版） ---------- */
 
-            function openMergeDialog() {
-              var dir = $('hgpDlSeries') ? $('hgpDlSeries').value : '';
-              if (!dir) {
-                bridge().toast('请先在上方选择要合并的剧名');
-                var sel = $('hgpDlSeries');
-                if (sel) sel.focus();
-                return;
-              }
+            /** 多选合并入口：拉取全部已下载剧，弹出可勾选、可调顺序的队列。 */
+            async function openMergeDialog() {
               if (!dlProbe || !dlProbe.ok) {
                 var why = (dlProbe && dlProbe.error) ? ('：' + dlProbe.error) : '';
                 bridge().toast('ffmpeg 不可用，无法合并' + why + '（可在下载管理「更多 → 重新检测 ffmpeg」里查看具体原因）');
                 return;
               }
               var b = bridge();
-              b.api('/download/merge/episodes?dir=' + encodeURIComponent(dir)).then(function (info) {
-                if ((info.episodes || []).length < 2) {
-                  b.toast('《' + dir + '》已下载分集不足两集');
-                  return;
-                }
-                showMergeModal(dir, info, !!dlProbe.ffprobe);
-              }).catch(function (e) {
-                b.toast('读取分集失败：' + ((e && e.message) || e));
-              });
+              try {
+                var jf = await b.api('/download/files');
+                var series = (jf.series || []).slice().sort(function (a, c) {
+                  return String(a.display || a.name).localeCompare(String(c.display || c.name), 'zh');
+                });
+                if (!series.length) { b.toast('还没有已下载的剧集'); return; }
+                showMergeModal(series, !!dlProbe.ffprobe);
+              } catch (e) {
+                b.toast('读取已下载剧集失败：' + ((e && e.message) || e));
+              }
             }
 
-            function showMergeModal(dir, info, hasFfprobe) {
+            /**
+             * 多选合并弹窗：勾选多部剧，右侧显示队列顺序，可用 ↑↓ 调整。
+             * 提交后按队列顺序串行合并，每部各自输出一个 mp4。
+             */
+            function showMergeModal(series, hasFfprobe) {
               var old = $('hgpMergeModal');
               if (old) old.remove();
               var wrap = el('div', 'hgm-wrap');
               wrap.id = 'hgpMergeModal';
-              var card = el('div', 'hgm-card');
+              var card = el('div', 'hgm-card hgm-wide');
 
-              var h = el('h3', 'hgm-title', '▤ 合并整部剧');
-              card.appendChild(h);
+              card.appendChild(el('h3', 'hgm-title', '▤ 合并整部剧（多选）'));
+              card.appendChild(el('p', 'hgm-p',
+                '勾选要合并的剧，按右侧队列顺序依次合并；同一时刻只合并一部，前一部完成后自动开始下一部。'
+                + '每部各自输出一个 mp4 到剧根目录，未下载的分集不会自动补全。'));
 
-              var p1 = el('p', 'hgm-p');
-              p1.textContent = '将《' + dir + '》的全部已下载分集合并为一个 mp4。未下载的分集不会自动补全。';
-              card.appendChild(p1);
+              var body = el('div', 'hgm-body');
 
-              var lines = [
-                ['高质量分辨率合并', '先检查实际文件，全部达到 1080P 才能开始；有低清分集请选择快速或兼容合并。'],
-                ['快速合并', '优先无损拼接，保留每段原分辨率，部分设备可能不兼容。'],
-                ['兼容合并', '必要时转为 H.264/AAC，仍保留每段原分辨率，处理较慢。'],
-              ];
-              lines.forEach(function (pair) {
-                var p = el('p', 'hgm-p');
-                var strong = el('b', null, pair[0] + '：');
-                p.appendChild(strong);
-                p.appendChild(document.createTextNode(pair[1]));
-                card.appendChild(p);
+              // 左侧：全部剧集勾选列表
+              var left = el('div', 'hgm-pane');
+              left.appendChild(el('div', 'hgm-pane-title', '选择剧集（' + series.length + '）'));
+              var list = el('div', 'hgm-slist');
+              var labelOf = {};
+              series.forEach(function (s) {
+                var name = s.name;
+                labelOf[name] = s.display || s.name;
+                var row = el('label', 'hgm-srow');
+                var cb = el('input', 'hgm-scb');
+                cb.type = 'checkbox';
+                cb.value = name;
+                row.appendChild(cb);
+                row.appendChild(el('span', 'hgm-sname', labelOf[name]));
+                row.appendChild(el('span', 'hgm-scount', (s.count || 0) + ' 集'));
+                list.appendChild(row);
               });
-              var p4 = el('p', 'hgm-p muted', '三种方式都保留原文件，只合并已下载分集，不自动补全，也不会把低清变成高清。');
-              card.appendChild(p4);
+              left.appendChild(list);
+              var quick = el('div', 'hgm-quick');
+              var allBtn = el('button', 'hgp-btn small', '全选');
+              allBtn.type = 'button';
+              var noneBtn = el('button', 'hgp-btn small', '清空');
+              noneBtn.type = 'button';
+              quick.appendChild(allBtn);
+              quick.appendChild(noneBtn);
+              left.appendChild(quick);
+              body.appendChild(left);
+
+              // 右侧：合并队列（勾选顺序，可 ↑↓ 调整）
+              var right = el('div', 'hgm-pane');
+              right.appendChild(el('div', 'hgm-pane-title', '合并队列（按此顺序）'));
+              var queue = el('div', 'hgm-queue');
+              right.appendChild(queue);
+              body.appendChild(right);
+
+              card.appendChild(body);
+              card.appendChild(el('p', 'hgm-p muted',
+                '合并方式都保留原文件，只合并已下载分集，不自动补全，也不会把低清变成高清。'));
 
               var lab = el('label', 'hgm-check');
-              var cb = el('input', null, '');
-              cb.type = 'checkbox';
-              lab.appendChild(cb);
+              var delCb = el('input', null, '');
+              delCb.type = 'checkbox';
+              lab.appendChild(delCb);
               lab.appendChild(document.createTextNode('合并成功后删除已合并分集'));
               card.appendChild(lab);
-              var tip = el('div', 'hgm-check-tip',
-                '开启后会永久删除本次已合并的分集视频；合并失败、取消或输出不存在时不会删除。');
-              card.appendChild(tip);
+              card.appendChild(el('div', 'hgm-check-tip',
+                '开启后会永久删除本次已合并的分集视频；合并失败、取消或输出不存在时不会删除。'));
+
+              var picked = [];   // 按勾选/调整后的顺序保存剧目录名
+              function paintQueue() {
+                queue.innerHTML = '';
+                if (!picked.length) {
+                  queue.appendChild(el('div', 'hgm-qempty', '尚未勾选剧集'));
+                  return;
+                }
+                picked.forEach(function (dir, i) {
+                  var row = el('div', 'hgm-qrow');
+                  row.appendChild(el('span', 'hgm-qno', (i + 1) + '.'));
+                  row.appendChild(el('span', 'hgm-qname', labelOf[dir] || dir));
+                  var acts = el('span', 'hgm-qacts');
+                  if (i > 0) {
+                    var up = el('button', 'hgp-ic', '↑');
+                    up.type = 'button';
+                    up.title = '上移';
+                    up.addEventListener('click', function () {
+                      var t = picked[i - 1]; picked[i - 1] = picked[i]; picked[i] = t; paintQueue();
+                    });
+                    acts.appendChild(up);
+                  }
+                  if (i < picked.length - 1) {
+                    var dn = el('button', 'hgp-ic', '↓');
+                    dn.type = 'button';
+                    dn.title = '下移';
+                    dn.addEventListener('click', function () {
+                      var t = picked[i + 1]; picked[i + 1] = picked[i]; picked[i] = t; paintQueue();
+                    });
+                    acts.appendChild(dn);
+                  }
+                  var rm = el('button', 'hgp-ic', '✕');
+                  rm.type = 'button';
+                  rm.title = '移出队列';
+                  rm.addEventListener('click', function () {
+                    picked.splice(i, 1);
+                    Array.prototype.forEach.call(list.querySelectorAll('.hgm-scb'), function (cb) {
+                      if (cb.value === dir) cb.checked = false;
+                    });
+                    paintQueue();
+                  });
+                  acts.appendChild(rm);
+                  row.appendChild(acts);
+                  queue.appendChild(row);
+                });
+              }
+              paintQueue();
+
+              Array.prototype.forEach.call(list.querySelectorAll('.hgm-scb'), function (cb) {
+                cb.addEventListener('change', function () {
+                  var v = cb.value;
+                  if (cb.checked) { if (picked.indexOf(v) < 0) picked.push(v); }
+                  else { picked = picked.filter(function (x) { return x !== v; }); }
+                  paintQueue();
+                });
+              });
+              allBtn.addEventListener('click', function () {
+                picked = series.map(function (s) { return s.name; });
+                Array.prototype.forEach.call(list.querySelectorAll('.hgm-scb'), function (cb) { cb.checked = true; });
+                paintQueue();
+              });
+              noneBtn.addEventListener('click', function () {
+                picked = [];
+                Array.prototype.forEach.call(list.querySelectorAll('.hgm-scb'), function (cb) { cb.checked = false; });
+                paintQueue();
+              });
 
               var ops = el('div', 'hgm-ops');
               var defs = [
@@ -5921,8 +6188,11 @@ jobs:
                 if (d[2]) { btn.disabled = true; btn.title = d[3]; }
                 btn.addEventListener('click', function () {
                   if (d[0] === 'cancel') { wrap.remove(); return; }
+                  if (!picked.length) { bridge().toast('请至少勾选一部剧'); return; }
+                  var batch = picked.slice();
+                  var del = delCb.checked;
                   wrap.remove();
-                  doMerge(dir, null, d[0], cb.checked);
+                  doMergeBatch(batch, d[0], del);
                 });
                 ops.appendChild(btn);
               });
@@ -5932,16 +6202,18 @@ jobs:
               document.body.appendChild(wrap);
             }
 
-            async function doMerge(dir, indexes, mode, deleteAfter) {
+            async function doMergeBatch(dirs, mode, deleteAfter) {
               var b = bridge();
               try {
-                var payload = { dir: dir, mode: mode || 'smart', delete_after: deleteAfter === true };
-                if (Array.isArray(indexes)) {
-                  if (indexes.length < 2) { b.toast('至少勾选两集才能合并'); return; }
-                  payload.indexes = indexes;
-                }
-                await callJson('/download/merge', payload);
-                b.toast('合并任务已提交（' + ({ hq: '高质量', fast: '快速', compat: '兼容', smart: '智能' }[mode] || '智能') + '）');
+                var r = await callJson('/download/merge/batch', {
+                  dirs: dirs, mode: mode || 'smart', delete_after: deleteAfter === true,
+                });
+                var n = (r.tasks || []).length;
+                var errs = r.errors || [];
+                var msg = '已按顺序提交 ' + n + ' 部剧的合并任务（'
+                  + ({ hq: '高质量', fast: '快速', compat: '兼容', smart: '智能' }[mode] || '智能') + '），将依次进行';
+                if (errs.length) msg += '；' + errs.length + ' 部未入队：' + errs[0];
+                b.toast(msg);
                 dlTab = 'merge';
                 renderDl($('view'));
               } catch (e) {
@@ -5958,13 +6230,15 @@ jobs:
                 var tasks = j.tasks || [];
                 if (!tasks.length) {
                   box.innerHTML = emptyHtml('🎬', '还没有合并任务',
-                    '在「已下载分集」里选好剧名，点「合并整部剧」开始。');
+                    '点「合并整部剧（多选）」勾选剧集并调整顺序，按队列依次合并。');
                   return;
                 }
                 box.innerHTML = '<div class="hgp-list">' + tasks.map(function (t) {
                   var st = t.status;
-                  var label = st === 'running' ? '合并中' : (st === 'done' ? '已完成' : '失败');
-                  var cls = st === 'running' ? 'run' : (st === 'done' ? 'ok' : 'bad');
+                  var label = st === 'running' ? '合并中'
+                    : (st === 'queued' ? ('排队中' + (t.queue_pos ? ' 第' + t.queue_pos + '位' : ''))
+                    : (st === 'done' ? '已完成' : '失败'));
+                  var cls = st === 'running' ? 'run' : (st === 'queued' ? 'wait' : (st === 'done' ? 'ok' : 'bad'));
                   var modeName = { hq: '高质量', fast: '快速', compat: '兼容', smart: '智能' }[t.mode] || (t.mode || '智能');
                   return ''
                     + '<div class="hgp-row">'
@@ -5980,7 +6254,7 @@ jobs:
                     + '</div>';
                 }).join('') + '</div>';
 
-                if (tasks.some(function (t) { return t.status === 'running'; })) {
+                if (tasks.some(function (t) { return t.status === 'running' || t.status === 'queued'; })) {
                   stopTimer();
                   timer = setInterval(function () {
                     if (current !== 'dl' || dlTab !== 'merge') { stopTimer(); return; }
@@ -6983,6 +7257,33 @@ jobs:
                 const m = Json.obj();
                 m.ok = true;
                 m.task = t;
+                Res.json(req, res, 202, m);
+                return;
+              }
+
+              if (pathname === '/download/merge/batch') {
+                if (method !== 'POST') {
+                  Res.fail(req, res, 405, '请用 POST');
+                  return;
+                }
+                const payload = await readJson(req);
+                const dirs = Array.isArray(payload.dirs)
+                  ? payload.dirs.map((d) => String(d)).filter((d) => d !== '')
+                  : [];
+                let r;
+                try {
+                  r = Merge.startBatch(dirs, {
+                    mode: payload.mode,
+                    delete_after: payload.delete_after === true,
+                  });
+                } catch (e) {
+                  Res.fail(req, res, 400, errText(e));
+                  return;
+                }
+                const m = Json.obj();
+                m.ok = true;
+                m.tasks = r.tasks;
+                m.errors = r.errors;
                 Res.json(req, res, 202, m);
                 return;
               }
