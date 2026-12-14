@@ -1,0 +1,248 @@
+/* 下载管理面板样式
+ * 全部走 styles.css 里的语义变量，因此深色 / 浅色主题自动跟随，不需要额外适配。
+ */
+
+.dlm-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, .55);
+  backdrop-filter: blur(2px);
+}
+
+.dlm-modal[hidden] { display: none; }
+
+.dlm-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 100%);
+  max-height: min(82vh, 720px);
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  color: var(--fg);
+  overflow: hidden;
+}
+
+.dlm-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  flex: 0 0 auto;
+}
+
+.dlm-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.dlm-tabs {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.dlm-tabs button {
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.dlm-tabs button.on {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #fff;
+}
+
+.dlm-msg {
+  display: none;
+  padding: 8px 14px;
+  font-size: 13px;
+  color: var(--fg-dim);
+  background: var(--bg-elev2);
+  border-bottom: 1px solid var(--line);
+  flex: 0 0 auto;
+}
+
+.dlm-msg.show { display: block; }
+.dlm-msg.err { color: var(--err); }
+
+.dlm-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dlm-empty {
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--fg-mute);
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.dlm-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.dlm-card {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-elev2);
+}
+
+.dlm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dlm-row b {
+  font-size: 15px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.dlm-sub {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--fg-dim);
+}
+
+.dlm-bar {
+  margin-top: 8px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.dlm-bar i {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--brand), var(--brand-2));
+  transition: width .3s ease;
+}
+
+.dlm-badge {
+  margin-left: auto;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  color: var(--fg-dim);
+}
+
+.dlm-badge.dlm-running { color: var(--accent); border-color: var(--accent); }
+.dlm-badge.dlm-done { color: var(--ok); border-color: var(--ok); }
+.dlm-badge.dlm-failed { color: var(--err); border-color: var(--err); }
+.dlm-badge.dlm-cancelled { color: var(--fg-mute); }
+
+.dlm-tag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+  color: var(--fg-mute);
+}
+
+.dlm-tag.on { color: var(--ok); border-color: var(--ok); }
+
+.dlm-fail {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--err);
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.dlm-files {
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+.dlm-files summary {
+  cursor: pointer;
+  color: var(--fg-dim);
+  user-select: none;
+}
+
+.dlm-files ul {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dlm-files li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--bg-elev);
+}
+
+.dlm-fname { flex: 1 1 auto; word-break: break-all; }
+.dlm-dim { color: var(--fg-mute); font-size: 12px; white-space: nowrap; }
+
+.dlm-x {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.dlm-x:hover { color: var(--err); border-color: var(--err); }
+
+.dlm-ops {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.dlm-ops .btn { padding: 5px 12px; font-size: 13px; }
+
+.dlm-ops .btn.danger { color: var(--err); border-color: var(--err); }
+
+.dlm-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  flex: 0 0 auto;
+}
+
+@media (max-width: 560px) {
+  .dlm-head { flex-wrap: wrap; }
+  .dlm-tabs { margin-left: 0; }
+}
