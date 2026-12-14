@@ -1,0 +1,66 @@
+# 红果短剧网页版（sunnysky123/hongguo-web）—— 极空间 x86 NAS 部署
+#
+# 这个项目【可以下载】：播放器底部「下载」按钮，支持起止集号批量下载，
+# 成品落盘为 download/<剧名>/第N集.mp4。
+#
+# 首次使用需先构建镜像（见 README）：
+#   docker build -f Dockerfile.web -t hongguo-web:1.4.0 .
+
+services:
+  hongguo-web:
+    image: hongguo-web:1.4.0
+
+    # 镜像不在本地时自动构建（需 Docker 能访问 GitHub）。
+    # 已有镜像则直接用，不会重复构建。
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        VERSION: "1.4.0"
+
+    container_name: hongguo-web
+
+    # 以指定 UID/GID 运行，避免容器内文件在 NAS 上权限错乱
+    user: "${PUID:-1000}:${PGID:-1000}"
+
+    ports:
+      - "${BIND_ADDRESS:-0.0.0.0}:${PORT:-8000}:8000"
+
+    environment:
+      TZ: "Asia/Shanghai"
+      BIND_HOST: "0.0.0.0"
+      PORT: "8000"
+      # 容器内无图形会话，必须关闭自动开浏览器
+      HG_OPEN_BROWSER: "0"
+      # 管理令牌：对外暴露时务必设置！留空会自动生成 64 位口令
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
+      HONGGUO_DATA_DIR: "/data"
+      HONGGUO_DOWNLOAD_DIR: "/downloads"
+      # 批量下载并发集数（1-8）。调大可能拖慢播放
+      HONGGUO_DOWNLOAD_CONCURRENCY: "${DOWNLOAD_CONCURRENCY:-2}"
+
+    volumes:
+      # 下载成品：<剧名>/第N集.mp4
+      - "${HONGGUO_DOWNLOADS:-./downloads}:/downloads"
+      # 解密缓存，可丢
+      - "${HONGGUO_CACHE:-./cache}:/data"
+      # 【重要】设备身份与密钥。丢失会导致 device_id 变化，
+      # 短时间身份跳变会被上游判定为异常流量
+      - "${HONGGUO_CONFIG:-./config}:/app/server/config"
+
+    restart: unless-stopped
+    init: true
+
+    # 下载/解密吃 CPU，给足资源；按 NAS 实际情况调整
+    deploy:
+      resources:
+        limits:
+          cpus: "${CPU_LIMIT:-2.0}"
+          memory: ${MEM_LIMIT:-2g}
+
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))]"
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

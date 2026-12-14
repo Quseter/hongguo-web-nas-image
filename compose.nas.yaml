@@ -1,0 +1,76 @@
+# 红果短剧网页版（sunnysky123/hongguo-web）—— 极空间 x86 NAS 专用
+#
+# 配套镜像：hongguo-web:1.4.0（含「下载管理」面板 + 下载成品自动生成 .nfo）
+#   镜像包：https://github.com/Quseter/hongguo-web-nas-image/releases/tag/v1.4.0
+#   选 hongguo-web-1.4.0-amd64.tar
+#
+# 使用前只需改 2 处（都已用 【必改】 标出）：
+#   1. volumes 里 HONGGUO 下载目录的左侧路径
+#   2. ADMIN_TOKEN 建议换成你自己的（当前值是随机生成的，可直接用）
+#
+# 极空间用法：Docker → 项目 → 新建 → 粘贴本文件全部内容 → 部署
+
+services:
+  hongguo-web:
+    image: hongguo-web:1.4.0
+    container_name: hongguo-web
+
+    # 镜像内 node 用户就是 1000:1000，与极空间一致
+    user: "1000:1000"
+
+    ports:
+      # 左侧 8000 可改，避免与 NAS 上其他服务冲突
+      - "8000:8000"
+
+    environment:
+      TZ: "Asia/Shanghai"
+      # 容器内必须 0.0.0.0，否则外部访问不到
+      BIND_HOST: "0.0.0.0"
+      PORT: "8000"
+      # 容器内没有图形会话，必须关闭自动开浏览器
+      HG_OPEN_BROWSER: "0"
+      # 管理令牌（已随机生成，可直接用；想换就换成 openssl rand -hex 32 的结果）
+      ADMIN_TOKEN: "565ddf38f803ec303c0c762ed1c06d47a2b7e85333b97f6a03eb9f4d39f5f127"
+      HONGGUO_DATA_DIR: "/data"
+      HONGGUO_DOWNLOAD_DIR: "/downloads"
+      # 批量下载并发集数（1-8）。默认顺序下载，此项仅非顺序模式生效
+      HONGGUO_DOWNLOAD_CONCURRENCY: "2"
+      # 看门狗：长时间挂机卡死时自动重启容器。以下为默认值，一般无需改
+      # HONGGUO_WATCHDOG_ENABLED: "true"
+      # HONGGUO_WATCHDOG_INTERVAL_S: "15"
+      # HONGGUO_WATCHDOG_FAIL_LIMIT: "3"
+      # HONGGUO_WATCHDOG_GRACE_S: "60"
+
+    volumes:
+      # 【必改】左侧换成 NAS 上的真实绝对路径（极空间 文件管理 → 右键 → 属性 里看）
+      # 下载成品落在该目录：<剧名>/第N集.mp4
+      - "/vol1/1000/红果短剧:/downloads"
+
+      # 解密缓存 + 本机记录（观看历史/收藏/拉黑/搜索历史存在 library.json）
+      # 注意：library.json 是你的收藏记录，备份时请一并保留；只删其它缓存文件不影响
+      - "/vol1/1000/红果短剧-cache:/data"
+
+      # ⚠️ 极空间实测：图形界面【不支持命名卷】，保存时会把 hg-config 自动改写成
+      # ./config，并在项目目录 /nvme17/my/data/appData/hongguo-web/config 下建空目录。
+      # 空目录一挂载就会把镜像里烘好的 config.json 遮住，启动立即报错：
+      #   「config.json 缺少 upstream.api_host」
+      # 所以部署前必须把 config.json 放进那个目录（已随包附带，NAS 上已写入）。
+      # 之后的 apikeys.json 也会生成在同一目录，正好可以直接备份，比命名卷更好。
+      - ./config:/app/server/config
+
+    restart: unless-stopped
+    init: true
+
+    # 资源上限，按 NAS 实际情况调整
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2g
+
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))]"
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

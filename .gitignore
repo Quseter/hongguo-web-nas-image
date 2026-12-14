@@ -2,3 +2,17 @@
 *.tar
 *.tar.gz
 *.zip
+
+# 设备身份与链路密钥（绝不提交）
+server/config/apikeys.json
+
+# 环境变量（只提交 .example）
+.env
+.env.web
+*.local
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
