@@ -1,0 +1,150 @@
+# 红果短剧网页版（sunnysky123/hongguo-web）容器化
+#
+# 该项目零第三方依赖、纯 JS、无构建步骤，因此容器化只需拷源码 + 跑入口脚本。
+# 不需要编译 FFmpeg（签名与 CENC 解密都是纯 JS 实现）。
+#
+# 构建：
+#   docker build -t hongguo-web:1.4.0 .
+#   docker build --build-arg VERSION=1.4.0 -t hongguo-web:1.4.0 .
+
+FROM node:22-alpine
+
+ARG VERSION=1.4.0
+
+# ca-certificates：上游 HTTPS 请求需要
+# ffmpeg：「合并整包」用 concat demuxer 无重编码拼接分集（不装也能跑，只是不能合并）
+RUN apk add --no-cache ca-certificates tzdata ffmpeg
+
+ENV TZ=Asia/Shanghai
+
+WORKDIR /app
+
+# 拉取指定版本源码（浅克隆，不含 .git）
+RUN apk add --no-cache git \
+ && git clone --depth 1 --branch "v${VERSION}" \
+      https://github.com/sunnysky123/hongguo-web.git /tmp/src \
+ && cp -r /tmp/src/server /tmp/src/web /tmp/src/package.json /app/ \
+ && rm -rf /tmp/src \
+ && apk del git
+
+# 预置配置：基于上游原版 config.json，仅改 4 项——
+#   api.host=0.0.0.0（容器内必须，否则外部访问不到）
+#   launcher.open_browser=false（容器内无图形会话）
+#   runtime.data_dir=/data、runtime.download.dir=/downloads（挂载点）
+# ⚠️ 绝对不能删掉 upstream 段：缺少 upstream.api_host 时程序启动即报错退出
+#    （client.js:36 抛「config.json 缺少 upstream.api_host」）
+RUN cat > /app/server/config/config.json <<'JSON'
+{
+  "_说明": "hongguo-web 启动配置。改完保存即可生效，无需设置任何环境变量。",
+  "_优先级": "命令行参数 > 环境变量 > 本文件 > 内置默认值。临时覆盖可用环境变量，如 PORT=9000。",
+  "_提示": "查看当前实际生效的配置：node server/src/main.js --config",
+  "api": {
+    "_说明": "API 服务（网页后端）监听设置",
+    "host": "0.0.0.0",
+    "_host提示": "改成 0.0.0.0 可让局域网内其他设备访问；仅在可信网络下这么做",
+    "port": 8000
+  },
+  "launcher": {
+    "_说明": "启动器自身行为",
+    "open_browser": false,
+    "_open_browser提示": "设为 false 启动后不自动打开浏览器"
+  },
+  "upstream": {
+    "_说明": "上游接口参数（原 content-config.json，固定值，一般不需要修改）",
+    "api_host": "api5-normal-sinfonlinea.fqnovel.com",
+    "_api_host提示": "上游 API 域名。可用环境变量 HONGGUO_HOST 临时覆盖",
+    "base_query": {
+      "_说明": "所有上游请求都会带上的基础 query 参数",
+      "aid": "8662",
+      "app_name": "novelread",
+      "version_code": "72232",
+      "version_name": "7.2.2.32",
+      "channel": "audit",
+      "device_platform": "android",
+      "device_type": "audit-windows",
+      "os_version": "12",
+      "update_version_code": "72232"
+    },
+    "session_headers": {
+      "_说明": "所有上游请求都会带上的请求头",
+      "user-agent": "hongguo-web/1.0",
+      "x-tt-store-region": "cn-sh",
+      "x-tt-store-region-src": "uid",
+      "passport-sdk-version": "5051452",
+      "sdk-version": "2"
+    }
+  },
+  "runtime": {
+    "_说明": "运行时调优参数，通常无需改动",
+    "data_dir": "/data",
+    "_data_dir提示": "留空使用默认 server（视频解密缓存落在 server/stream-cache）。设备身份与链路密钥均落在 server/config/apikeys.json，不随本项变化",
+    "device_id": "",
+    "_device_id提示": "留空自动生成。多实例同时跑时给每个实例设不同值，可避免设备身份互撞",
+    "throttle_ms": 260,
+    "_throttle_ms提示": "同一接口两次请求的最小间隔（毫秒），防风控。调大更安全，调小更快",
+    "cache": {
+      "max_files": 30,
+      "_max_files提示": "视频缓存文件数上限，超出后按最后修改时间删除最旧的；设为 0 表示不限",
+      "mem_max": 4096,
+      "mem_max_mb": 128,
+      "img_max_mb": 64,
+      "img_max_kb": 4096
+    },
+    "rate_buckets_max": 4096,
+    "rate_bucket_idle_ms": 600,
+    "sweep_interval_ms": 60,
+    "watchdog": {
+      "enabled": true,
+      "interval_s": 15,
+      "timeout_s": 5,
+      "fail_limit": 3,
+      "grace_s": 60
+    },
+    "download": {
+      "dir": "/downloads",
+      "_dir提示": "剧集下载目录（相对项目根目录）。每部剧在其下建以剧名命名的文件夹，视频文件为「第N集.mp4」。可用环境变量 HONGGUO_DOWNLOAD_DIR 覆盖",
+      "sequential": true,
+      "concurrency": 1,
+      "_concurrency提示": "非顺序模式下的同时下载集数上限（1-8）。默认 1；可用环境变量 HONGGUO_DOWNLOAD_CONCURRENCY 覆盖",
+      "interval_ms": 500,
+      "_interval_ms提示": "每集下载完成后的最小间隔（毫秒）；可用环境变量 HONGGUO_DOWNLOAD_INTERVAL_MS 覆盖"
+    }
+  }
+}
+JSON
+
+# 打补丁：下载管理面板 + 下载成品自动生成 .nfo / 封面
+# overlay/ 需位于构建上下文（workflow 会先生成；本地构建时仓库里应已有该目录）
+COPY overlay /tmp/overlay
+RUN node /tmp/overlay/patch.js /app \
+ && rm -rf /tmp/overlay
+
+# 运行时需要可写的目录
+#   /downloads          剧集下载成品
+#   /data               解密缓存（stream-cache）
+#   /app/server/config  设备身份与密钥 apikeys.json（务必持久化！）
+RUN mkdir -p /downloads /data /app/server/config \
+ && chown -R node:node /downloads /data /app
+
+USER node
+
+# 关键环境变量
+#   BIND_HOST       覆盖 config.json 的 api.host
+#   PORT            监听端口
+#   ADMIN_TOKEN     管理令牌；对外暴露时必须设置
+#   HONGGUO_DOWNLOAD_DIR        下载目录
+#   HONGGUO_DOWNLOAD_CONCURRENCY 批量下载并发集数（1-8）
+#   HG_OPEN_BROWSER 容器内必须为 0
+ENV BIND_HOST=0.0.0.0 \
+    PORT=8000 \
+    HG_OPEN_BROWSER=0 \
+    HONGGUO_DATA_DIR=/data \
+    HONGGUO_DOWNLOAD_DIR=/downloads \
+    HONGGUO_DOWNLOAD_CONCURRENCY=2
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8000)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+CMD ["node", "server/src/main.js"]
