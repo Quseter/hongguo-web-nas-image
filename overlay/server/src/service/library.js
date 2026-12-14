@@ -8,8 +8,8 @@
  *
  * 前端策略（见 hg-pages.js / app.js 的 LIB 补丁）：
  *   - 启动时 GET /library 拉回 NAS 数据覆盖 localStorage（NAS 为准）；
- *   - 每次写入 fire-and-forget POST /library 同步；
- *   - 即使浏览器清了数据，重装后也能从 NAS 恢复。
+   * - 每次写入 fire-and-forget POST /library 同步；
+   * - 即使浏览器清了数据，重装后也能从 NAS 恢复。
  *
  * 落盘位置：runtime.data_dir（config.json 里是 /data，已挂载到 NAS 真实目录）。
  * 原子写：先写临时文件再 rename，避免写一半断电留下半截 JSON。
