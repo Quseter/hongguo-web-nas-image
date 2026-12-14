@@ -1,0 +1,599 @@
+/* 红果短剧 · 侧栏版界面皮肤
+ *
+ * 目标排版（对齐官方网页版）：
+ *   左侧固定导航栏 + 顶部搜索条 + 「发现短剧」大标题与右侧操作区
+ *   + 分类/榜单两级文字标签 + 主题胶囊 + 排序状态行 + 7 列海报网格
+ *
+ * 与上游 styles.css 的关系：
+ *   本文件在 styles.css 之后加载，只覆盖「外壳 + 列表」相关规则；
+ *   播放器、弹层、密钥卡片等一律沿用上游样式，不动。
+ *   变量自带浅色/深色两套，主题切换按钮照常可用。
+ */
+
+/* ---------- 调色板 ---------- */
+:root {
+  --hg-bg: #ffffff;
+  --hg-bg-soft: #f7f8fa;
+  --hg-side: #fafbfc;
+  --hg-line: #eceef2;
+  --hg-line-2: #e5e6eb;
+  --hg-fg: #1d2129;
+  --hg-dim: #4e5969;
+  --hg-mute: #86909c;
+  --hg-brand: #ff3b4f;
+  --hg-brand-2: #ff6b3d;
+  --hg-brand-soft: #fff1f2;
+  --hg-hover: #f2f3f5;
+  --hg-shadow: 0 4px 16px rgba(20, 25, 45, .08);
+  --hg-side-w: 196px;
+}
+
+html[data-theme="dark"] {
+  --hg-bg: #0e0f13;
+  --hg-bg-soft: #13151b;
+  --hg-side: #12141a;
+  --hg-line: #252836;
+  --hg-line-2: #2c3040;
+  --hg-fg: #eef0f6;
+  --hg-dim: #a9afc2;
+  --hg-mute: #79809a;
+  --hg-brand-soft: rgba(255, 59, 79, .14);
+  --hg-hover: #1b1e28;
+  --hg-shadow: 0 6px 22px rgba(0, 0, 0, .4);
+}
+
+/* ---------- 外壳：侧栏 + 主区 ---------- */
+body {
+  background: var(--hg-bg);
+  color: var(--hg-fg);
+}
+
+.hgs-app {
+  display: grid;
+  grid-template-columns: var(--hg-side-w) minmax(0, 1fr);
+  min-height: 100vh;
+}
+
+.hgs-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--hg-bg);
+}
+
+/* ---------- 侧栏 ---------- */
+.hgs-side {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 10px 12px;
+  background: var(--hg-side);
+  border-right: 1px solid var(--hg-line);
+}
+
+/* 品牌区：复用上游 .brand 节点（已搬进侧栏），改成「图标 + 名称 + 副标题」 */
+.hgs-side .brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 8px 14px;
+}
+
+/* 图标由 hg-skin.js 插入（内联 SVG，不依赖图标字体） */
+.hgs-logo-ic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--hg-brand), var(--hg-brand-2));
+  box-shadow: 0 2px 8px rgba(255, 59, 79, .35);
+}
+
+.hgs-logo-ic svg { display: block; }
+
+.hgs-brand-txt { min-width: 0; }
+
+.hgs-side .brand .logo {
+  display: block;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: .3px;
+  background: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+  color: var(--hg-fg);
+  line-height: 1.25;
+}
+
+.hgs-side .brand .sub {
+  display: block;
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--hg-mute);
+  line-height: 1.25;
+}
+
+.hgs-side-label {
+  padding: 10px 10px 6px;
+  font-size: 12px;
+  color: var(--hg-mute);
+}
+
+/* 导航项：上游 #tabs 整体搬进侧栏，.tab 变成整行按钮 */
+.hgs-side .tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* 上游 .tabs 是横向布局下的 flex:1，搬到纵向侧栏后会把导航撑高、把后面的分组挤到底部 */
+  flex: none;
+  overflow: visible;
+}
+
+/* 「筛选浏览」与发现页顶部的条件区重复，「最新上架」由摇一摇接管随机发现，侧栏都不再显示 */
+.hgs-side .tab[data-tab="browse"],
+.hgs-side .tab[data-tab="latest"] { display: none; }
+
+.hgs-side .tab,
+.hgs-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hg-dim);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .14s, color .14s;
+}
+
+.hgs-side .tab:hover,
+.hgs-item:hover { background: var(--hg-hover); color: var(--hg-fg); }
+
+.hgs-side .tab.active,
+.hgs-item.on {
+  background: var(--hg-brand-soft);
+  color: var(--hg-brand);
+  font-weight: 600;
+}
+
+/* 导航图标：由 hg-skin.js 通过 data-ic 传入 emoji，不引入图标字体 */
+.hgs-side .tab::before,
+.hgs-item::before {
+  content: attr(data-ic);
+  flex: none;
+  width: 18px;
+  font-size: 14px;
+  line-height: 1;
+  text-align: center;
+  opacity: .9;
+}
+
+.hgs-side-foot {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--hg-line);
+}
+
+/* ---------- 顶栏 ---------- */
+.hgs-main .topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 24px;
+  background: var(--hg-bg);
+  border-bottom: 1px solid var(--hg-line);
+  backdrop-filter: none;
+}
+
+.hgs-main .topbar-right {
+  flex: 1;
+  min-width: 0;
+  gap: 10px;
+}
+
+.hgs-main .search-box {
+  flex: 1;
+  max-width: none;
+  padding: 0 0 0 4px;
+  border: 1px solid var(--hg-line-2);
+  background: var(--hg-bg-soft);
+}
+
+.hgs-main .search-box:focus-within { border-color: var(--hg-brand); }
+
+.hgs-main #search {
+  width: auto;
+  flex: 1 1 auto;
+  padding: 8px 12px;
+  font-size: 14px;
+  color: var(--hg-fg);
+}
+
+.hgs-main #search:focus { width: auto; }
+
+.hgs-main .search-btn {
+  padding: 7px 18px;
+  border-radius: 8px;
+  background: var(--hg-brand);
+  font-size: 13px;
+}
+
+.hgs-main .search-btn:hover { filter: brightness(1.06); }
+
+.hgs-main .icon-btn {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--hg-line-2);
+  border-radius: 8px;
+  background: var(--hg-bg);
+  color: var(--hg-dim);
+}
+
+.hgs-main .icon-btn:hover { border-color: var(--hg-brand); color: var(--hg-brand); }
+
+/* ---------- 页头：大标题 + 右侧操作区 ---------- */
+.hgs-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 22px 24px 6px;
+}
+
+.hgs-head h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: .5px;
+  color: var(--hg-fg);
+}
+
+.hgs-head p {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--hg-mute);
+}
+
+.hgs-ops {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hgs-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--hg-mute);
+}
+
+.hgs-select {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--hg-line-2);
+  border-radius: 8px;
+  background: var(--hg-bg);
+  color: var(--hg-fg);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+  cursor: pointer;
+}
+
+.hgs-select:focus { border-color: var(--hg-brand); }
+
+.hgs-btn {
+  height: 32px;
+  padding: 0 13px;
+  border: 1px solid var(--hg-line-2);
+  border-radius: 8px;
+  background: var(--hg-bg);
+  color: var(--hg-dim);
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: .14s;
+}
+
+.hgs-btn:hover { border-color: var(--hg-brand); color: var(--hg-brand); }
+
+.hgs-btn.primary {
+  border-color: var(--hg-brand);
+  background: var(--hg-brand);
+  color: #fff;
+  font-weight: 600;
+}
+
+.hgs-btn.primary:hover { filter: brightness(1.06); color: #fff; }
+
+.hgs-count {
+  font-size: 13px;
+  color: var(--hg-mute);
+  white-space: nowrap;
+}
+
+.hgs-count b { color: var(--hg-fg); font-weight: 600; }
+
+/* ---------- 主体 ---------- */
+.hgs-main .view {
+  flex: 1;
+  max-width: none;
+  margin: 0;
+  padding: 6px 24px 32px;
+}
+
+/* 发现页：两行文字标签 + 胶囊 + 排序行 */
+.hgs-disc { display: block; }
+
+.hgs-row {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  flex-wrap: wrap;
+  padding: 10px 0 2px;
+}
+
+.hgs-row .hgs-lab {
+  font-size: 13px;
+  color: var(--hg-mute);
+}
+
+.hgs-tabs { gap: 26px; }
+
+.hgs-tab {
+  position: relative;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: var(--hg-dim);
+  font: inherit;
+  font-size: 15px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color .14s;
+}
+
+.hgs-tab:hover { color: var(--hg-fg); }
+
+.hgs-tab.on {
+  color: var(--hg-fg);
+  font-weight: 700;
+}
+
+.hgs-tab.on::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--hg-brand);
+}
+
+/* 榜单行：第二级文字标签，选中项标红 */
+.hgs-boards .hgs-tab { font-size: 14px; }
+.hgs-boards .hgs-tab.on { color: var(--hg-brand); font-weight: 600; }
+.hgs-boards .hgs-tab.on::after { display: none; }
+
+/* 主题胶囊 */
+.hgs-chips { gap: 18px; }
+
+.hgs-chip {
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--hg-dim);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color .14s;
+}
+
+.hgs-chip:hover { color: var(--hg-fg); }
+
+.hgs-chip.on { color: var(--hg-brand); font-weight: 600; }
+
+.hgs-sortrow { gap: 10px; }
+
+.hgs-hint { font-size: 12px; color: var(--hg-mute); }
+
+/* 「隐藏条件」生效时收起条件区 */
+.hgs-disc.cond-off .hgs-row,
+.hgs-disc.cond-off .hgs-sortrow { display: none; }
+
+/* ---------- 网格与卡片 ---------- */
+.hgs-main .grid,
+.hgs-disc .grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 22px 16px;
+  margin-top: 12px;
+}
+
+@media (max-width: 1500px) {
+  .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+@media (max-width: 1240px) {
+  .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+@media (max-width: 980px) {
+  .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 12px; }
+}
+@media (max-width: 480px) {
+  .hgs-main .grid, .hgs-disc .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.hgs-main .card { cursor: pointer; }
+
+.hgs-main .card .poster {
+  aspect-ratio: 3 / 4;
+  border-radius: 10px;
+  background: var(--hg-bg-soft);
+  box-shadow: none;
+  border: 1px solid var(--hg-line);
+}
+
+.hgs-main .card:hover .poster { box-shadow: var(--hg-shadow); }
+
+/* 集数胶囊：居中贴底 */
+.hgs-main .card .eps {
+  left: 50%;
+  right: auto;
+  bottom: 8px;
+  transform: translateX(-50%);
+  padding: 2px 9px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, .62);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* 完结状态行（上游给了才显示） */
+.hgs-main .card .status {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--hg-mute);
+}
+
+/* 「看到第 N 集」挪到右上角：集数胶囊现在居中贴底，放左下会撞 */
+.hgs-main .card .seen {
+  top: 7px;
+  right: 7px;
+  left: auto;
+  bottom: auto;
+  max-width: calc(100% - 14px);
+}
+
+.hgs-main .card .title {
+  margin: 9px 0 2px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--hg-fg);
+}
+
+.hgs-main .card .tags {
+  font-size: 12px;
+  color: var(--hg-mute);
+}
+
+/* 「加载更多」卡片沿用上游结构，只做配色跟随 */
+.hgs-main .more-card .poster {
+  border: 1px dashed var(--hg-line-2);
+  background: var(--hg-bg-soft);
+}
+
+/* ---------- 其它标签页（榜单 / 最新 / 筛选 / 搜索） ---------- */
+.hgs-main .section-head {
+  margin: 14px 0 10px;
+  gap: 14px;
+}
+
+.hgs-main .section-head h2 {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--hg-fg);
+}
+
+.hgs-main .chips { gap: 18px; }
+
+.hgs-main .chip {
+  padding: 4px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--hg-dim);
+  font-size: 14px;
+}
+
+.hgs-main .chip:hover { color: var(--hg-fg); }
+
+.hgs-main .chip.on {
+  background: transparent;
+  color: var(--hg-brand);
+  font-weight: 600;
+}
+
+/* 筛选页的「应用筛选」按钮保持按钮形态 */
+.hgs-main .btn {
+  border-radius: 8px;
+  border-color: var(--hg-line-2);
+  background: var(--hg-bg);
+  color: var(--hg-dim);
+}
+
+.hgs-main .btn.primary {
+  border-color: var(--hg-brand);
+  background: var(--hg-brand);
+  color: #fff;
+}
+
+.hgs-main .loading,
+.hgs-main .empty { color: var(--hg-mute); }
+
+/* ---------- 状态栏 ---------- */
+.hgs-main .statusbar {
+  background: var(--hg-bg);
+  border-top: 1px solid var(--hg-line);
+  color: var(--hg-mute);
+  backdrop-filter: none;
+}
+
+/* ---------- 窄屏：侧栏改为顶部横向滚动条 ---------- */
+@media (max-width: 860px) {
+  .hgs-app { grid-template-columns: minmax(0, 1fr); }
+
+  .hgs-side {
+    position: static;
+    height: auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+    padding: 10px 12px;
+    border-right: 0;
+    border-bottom: 1px solid var(--hg-line);
+  }
+
+  .hgs-side .brand { padding: 0 8px 0 0; flex: none; }
+  .hgs-side .brand .sub { display: none; }
+  .hgs-side-label { display: none; }
+
+  .hgs-side .tabs { flex-direction: row; gap: 4px; }
+
+  .hgs-side .tab,
+  .hgs-item { width: auto; padding: 7px 10px; }
+
+  .hgs-side .tab::before,
+  .hgs-item::before { display: none; }
+
+  .hgs-side-foot { margin: 0; padding: 0; border: 0; }
+
+  .hgs-head { padding: 16px 14px 4px; }
+  .hgs-head h1 { font-size: 22px; }
+  .hgs-main .topbar { padding: 10px 14px; }
+  .hgs-main .view { padding: 4px 14px 24px; }
+}
