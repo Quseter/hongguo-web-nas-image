@@ -2195,6 +2195,7 @@
           + '    <div class="hgp-row-title">' + esc(t.out_name || t.dir) + '</div>'
           + '    <div class="hgp-row-meta">' + t.count + ' 集 · ' + esc(modeName) + '合并'
           + (t.attempt && t.attempt !== t.mode ? ' · 实际 ' + esc(t.attempt) : '')
+          + (t.no_audio ? ' · 成品无声音（源音频损坏）' : '')
           + (t.deleted_sources ? ' · 已删除 ' + t.deleted_sources + ' 个源文件' : '') + '</div>'
           + bar
           + (t.size ? '    <div class="hgp-row-meta">' + fmtSize(t.size) + '</div>' : '')
