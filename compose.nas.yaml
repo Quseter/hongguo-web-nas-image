@@ -9,6 +9,8 @@
 #   2. ADMIN_TOKEN 建议换成你自己的（当前值是随机生成的，可直接用）
 #
 # 极空间用法：Docker → 项目 → 新建 → 粘贴本文件全部内容 → 部署
+#
+# 【熔断续下 v3.5】上游熔断时下载任务整体暂停等冷却，冷却后自动续下当前集，不再刷大批失败集
 
 services:
   hongguo-web:
@@ -16,7 +18,8 @@ services:
     container_name: hongguo-web
 
     # 镜像内 node 用户就是 1000:1000，与极空间一致
-    user: "1000:1000"
+    # 【权限修复】极空间新建的 downloads/local 子目录属主是 root，容器用 1000:1000 会 EACCES
+    user: "0:0"
 
     ports:
       # 左侧 8000 可改，避免与 NAS 上其他服务冲突
@@ -33,6 +36,8 @@ services:
       ADMIN_TOKEN: "565ddf38f803ec303c0c762ed1c06d47a2b7e85333b97f6a03eb9f4d39f5f127"
       HONGGUO_DATA_DIR: "/data"
       HONGGUO_DOWNLOAD_DIR: "/downloads"
+      # 整季合并成片输出根目录（与下载目录分开），落到 /local/<剧名>/
+      HONGGUO_LOCAL_DIR: "/local"
       # 批量下载并发集数（1-8）。默认顺序下载，此项仅非顺序模式生效
       HONGGUO_DOWNLOAD_CONCURRENCY: "2"
       # 看门狗：长时间挂机卡死时自动重启容器。以下为默认值，一般无需改
@@ -43,8 +48,11 @@ services:
 
     volumes:
       # 【必改】左侧换成 NAS 上的真实绝对路径（极空间 文件管理 → 右键 → 属性 里看）
-      # 下载成品落在该目录：<剧名>/第N集.mp4
-      - "/vol1/1000/红果短剧:/downloads"
+      # 下载分集落在该目录：<剧名>/<剧名 第NN季>/<剧名 SxxExx.mp4> + nfo + 海报
+      - "/vol1/1000/红果短剧/downloads:/downloads"
+
+      # 整季合并成片单独放这里：<剧名>/<剧名 S01Exx.mp4> + tvshow.nfo + 海报
+      - "/vol1/1000/红果短剧/local:/local"
 
       # 解密缓存 + 本机记录（观看历史/收藏/拉黑/搜索历史存在 library.json）
       # 注意：library.json 是你的收藏记录，备份时请一并保留；只删其它缓存文件不影响
@@ -69,7 +77,12 @@ services:
           memory: 2g
 
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))]"
+      # 块列表写法，避免极空间网页编辑器把内联 [...] 的引号/括号弄坏
+      test:
+        - CMD
+        - node
+        - "-e"
+        - "fetch('http://127.0.0.1:8000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
       interval: 30s
       timeout: 5s
       start_period: 15s
