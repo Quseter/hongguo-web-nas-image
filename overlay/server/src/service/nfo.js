@@ -295,10 +295,75 @@ function writeSeriesNfo(dir, meta, seriesId, extraDirs) {
   savePoster(dirs, s(m, 'cover')).catch(() => { /* 静默放弃 */ });
 }
 
-/** 写季级 season.nfo（字段取自当前季）。 */
+/**
+ * 写「整季合并」成品的 tvshow.nfo 到合并目录（/local/<剧名>/）。
+ *
+ * 规则（用户指定）：
+ *   - 字段与下载目录里已有的 tvshow.nfo 完全一致（直接从那份文件复制）
+ *   - 只把 <title> 改成「原标题（整季合并）」；已带后缀则保持原样（幂等，重复合并不会变成"合并合并"）
+ *   - 每个合并剧目录只放这一个 nfo（tvshow.nfo），不放 season.nfo / 单集 nfo
+ *   - 顺带把剧根 poster.jpg 复制过去，媒体库才有封面（不是 nfo，不受"只要一个 nfo"限制）
+ *
+ * @param {string} srcSeriesDir 下载目录下的剧根（含 tvshow.nfo / poster.jpg）
+ * @param {string} destSeriesDir 合并目录下的剧根（/local/<剧名>）
+ * @returns {boolean} 是否成功写入
+ */
+const MERGED_TITLE_SUFFIX = '（整季合并）';
+function writeMergedSeriesNfo(srcSeriesDir, destSeriesDir) {
+  const src = String(srcSeriesDir === null || srcSeriesDir === undefined ? '' : srcSeriesDir);
+  const dst = String(destSeriesDir === null || destSeriesDir === undefined ? '' : destSeriesDir);
+  if (dst === '') throw new Error('合并输出目录为空');
+
+  let xml = '';
+  try {
+    const f = path.join(src, SERIES_FILE);
+    if (src !== '' && fs.existsSync(f) && fs.statSync(f).size > 0) {
+      xml = fs.readFileSync(f, 'utf8');
+    }
+  } catch (e) { xml = ''; }
+
+  if (xml !== '') {
+    // 只改 title 那一行，其余字段原样保留 —— 保证与下载版 tvshow.nfo 一致
+    xml = xml.replace(/<title>([\s\S]*?)<\/title>/, function (whole, inner) {
+      const raw = String(inner).trim();
+      return raw.indexOf(MERGED_TITLE_SUFFIX) >= 0 ? whole
+        : '<title>' + raw + MERGED_TITLE_SUFFIX + '</title>';
+    });
+    // 极端情况：源 nfo 恰好没有 title，补一个
+    if (xml.indexOf('<title>') < 0) {
+      xml = xml.replace('<tvshow>', '<tvshow>\n  <title>' + esc(MERGED_TITLE_SUFFIX) + '</title>');
+    }
+  } else {
+    // 老版本下载目录没有 tvshow.nfo：用剧目录名兜底，至少让合并目录有 nfo
+    let name = src === '' ? '' : path.basename(src);
+    if (name.trim() === '') name = path.basename(dst);
+    xml = '<?xml version="1.0" encoding="utf-8"?>\n<tvshow>\n'
+      + tag('title', name + MERGED_TITLE_SUFFIX)
+      + '</tvshow>\n';
+  }
+
+  fs.mkdirSync(dst, { recursive: true });
+  writeAtomic(path.join(dst, SERIES_FILE), xml);
+
+  // 封面同步：从下载剧根复制 poster.jpg 到合并剧根（已有则不覆盖）
+  try {
+    const srcPoster = path.join(src, POSTER_FILE);
+    if (src !== '' && fs.existsSync(srcPoster) && fs.statSync(srcPoster).size > 0) {
+      copyPoster(srcPoster, [dst]);
+    }
+  } catch (e) { /* 静默 */ }
+  return true;
+}
+
+/**
+ * 写季级 season.nfo（字段取自当前季）并把当季封面存到季目录。
+ * thumb 与季目录海报都用「当季」meta.cover，而不是第一季的封面：
+ * 同一部剧不同季海报不同，季目录要显示自己那一季的图。
+ */
 function writeSeasonNfo(dir, meta, p) {
   const m = meta === null || meta === undefined ? {} : meta;
   const premiered = dateOf(m.create_time);
+  const cover = s(m, 'cover');
 
   let x = '<?xml version="1.0" encoding="utf-8"?>\n<season>\n';
   x += tag('plot', s(m, 'abstract'));
@@ -307,10 +372,15 @@ function writeSeasonNfo(dir, meta, p) {
   x += tag('releasedate', premiered);
   x += tag('year', premiered === '' ? '' : premiered.slice(0, 4));
   x += '  <seasonnumber>' + p.season + '</seasonnumber>\n';
+  x += tag('thumb', cover);
   x += '</season>\n';
 
   fs.mkdirSync(dir, { recursive: true });
   writeAtomic(path.join(dir, SEASON_FILE), x);
+
+  // 季目录海报用当季封面并强制覆盖（旧目录里可能是第一季封面，必须换掉）。
+  // savePoster 内部已吞异常，抓不到不影响 nfo/下载。
+  savePoster([dir], cover, true).catch(() => { /* 静默放弃 */ });
 }
 
 /**
@@ -342,21 +412,24 @@ function writeEpisode(dir, ep, meta, p) {
 /**
  * 抓封面存成 poster.jpg（可写多份）。
  * 只接受图片响应；非 2xx、非图片、超时或体积过大都直接放弃。
- * 已有 poster.jpg 时不重复抓（避免每次任务都打一次上游图床）。
+ * 已有 poster.jpg 时不重复抓（避免每次任务都打一次上游图床）；
+ * force=true 时忽略已存在文件强制重抓（季目录换当季封面用）。
  */
-async function savePoster(dirs, url) {
+async function savePoster(dirs, url, force) {
   if (url === '' || !/^https?:\/\//i.test(url)) return;
   const targets = (Array.isArray(dirs) ? dirs : [dirs]).filter(Boolean);
   if (targets.length === 0) return;
 
   const first = path.join(targets[0], POSTER_FILE);
-  try {
-    if (fs.existsSync(first) && fs.statSync(first).size > 0) {
-      copyPoster(first, targets.slice(1));
+  if (!force) {
+    try {
+      if (fs.existsSync(first) && fs.statSync(first).size > 0) {
+        copyPoster(first, targets.slice(1));
+        return;
+      }
+    } catch (e) {
       return;
     }
-  } catch (e) {
-    return;
   }
 
   const ctl = new AbortController();
@@ -410,6 +483,7 @@ module.exports = {
   resolveSeason1,
   writeSeriesNfo,
   writeSeasonNfo,
+  writeMergedSeriesNfo,
   writeEpisode,
   writeSeries,
   savePoster,
