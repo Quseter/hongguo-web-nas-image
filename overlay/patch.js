@@ -61,7 +61,11 @@ function add(fromRel, toRel) {
 console.log('目标目录：' + ROOT);
 
 /* ───────────── 1. 新增文件 ───────────── */
+add('server/src/util/log.js', 'server/src/util/log.js');
 add('server/src/service/nfo.js', 'server/src/service/nfo.js');
+add('server/src/service/verify.js', 'server/src/service/verify.js');
+// 覆盖上游 app-source.js：补齐「空响应换新身份重试」（桌面版能连续下载的关键机制）
+add('server/src/service/app-source.js', 'server/src/service/app-source.js');
 add('server/src/service/merge.js', 'server/src/service/merge.js');
 add('server/src/service/watchdog.js', 'server/src/service/watchdog.js');
 add('server/src/service/library.js', 'server/src/service/library.js');
@@ -78,8 +82,8 @@ const DL = 'server/src/service/download.js';
 // 2.1 引入 nfo 模块
 patch(DL,
   "const Client = require('./client');\nconst Stream = require('./stream');",
-  "const Client = require('./client');\nconst Stream = require('./stream');\nconst Nfo = require('./nfo');",
-  '引入 nfo 模块');
+  "const Client = require('./client');\nconst Stream = require('./stream');\nconst Nfo = require('./nfo');\nconst Verify = require('./verify');",
+  '引入 nfo / verify 模块');
 
 // 2.1b 下载节流 + 全局顺序队列
 patch(DL,
@@ -195,7 +199,7 @@ patch(DL,
   + "  t.s1 = s1;\n"
   + "  // 元数据写失败只记一条 WARN，绝不能影响视频下载本身\n"
   + "  try {\n"
-  + "    Nfo.writeSeriesNfo(t.seriesDir, s1.meta, s1.sid, [t.dir]);\n"
+  + "    Nfo.writeSeriesNfo(t.seriesDir, s1.meta, s1.sid);\n"
   + "    Nfo.writeSeasonNfo(t.dir, meta, t.plan);\n"
   + "  } catch (e) {\n"
   + "    Log.warn('写入 tvshow/season.nfo 失败（' + t.title + '）：' + errMsg(e));\n"
@@ -207,6 +211,30 @@ patch(DL,
   "      const dest = path.join(t.dir, '第' + idx + '集.mp4');",
   "      const dest = path.join(t.dir, Nfo.episodeName(t.plan, idx, t.epOffset));",
   '分集文件名改 SxxExx + 集数偏移');
+
+// 2.4a 下载后逐集解码校验：坏集当场清缓存重下，不让坏帧流到合并阶段
+patch(DL,
+  "      const src = await Stream.ensureDecrypted(String(ep.vid), 'best', { allowBvc2: true });\n"
+  + "      const dest = path.join(t.dir, Nfo.episodeName(t.plan, idx, t.epOffset));\n"
+  + "      fs.mkdirSync(t.dir, { recursive: true });\n"
+  + "      const tmp = dest + '.part';\n"
+  + "      fs.copyFileSync(src, tmp);\n"
+  + "      fs.renameSync(tmp, dest);",
+  "      const src = await Stream.ensureDecrypted(String(ep.vid), 'best', { allowBvc2: true });\n"
+  + "      // ensureDecrypted 可能命中之前播过/下过的缓存成品；先校验，坏集当场清缓存重下。\n"
+  + "      // verifyEpisode 内部对 VVC 等非标准编码、工具不可用会自行跳过，绝不误杀。\n"
+  + "      const vr = await Verify.verifyEpisode(src, String(ep.vid));\n"
+  + "      if (!vr.ok) {\n"
+  + "        // 关键：必须清缓存，否则重试仍命中同一个坏文件，等于没重下。\n"
+  + "        Verify.clearCache(String(ep.vid));\n"
+  + "        throw new Error('逐集校验失败：' + vr.reason);\n"
+  + "      }\n"
+  + "      const dest = path.join(t.dir, Nfo.episodeName(t.plan, idx, t.epOffset));\n"
+  + "      fs.mkdirSync(t.dir, { recursive: true });\n"
+  + "      const tmp = dest + '.part';\n"
+  + "      fs.copyFileSync(src, tmp);\n"
+  + "      fs.renameSync(tmp, dest);",
+  '下载后逐集解码校验 + 坏集清缓存重下');
 
 // 2.5 不再写单集 nfo（只保留 tvshow.nfo / season.nfo）
 patch(DL,
@@ -528,6 +556,12 @@ patch(DL,
   + 'module.exports = {\n  start,\n  retry,\n  get,\n  snapshot,\n  settings,\n  updateSettings,\n  list,\n  cancel,\n  remove,\n  scanFiles,\n  deleteFiles,\n  MAX_RETRIES,\n};',
   '追加管理函数并导出');
 
+// 【v3.5 熔断续下】上面的定点补丁产出基线版本；这里用整文件版整体覆盖，
+// 加入「上游熔断 → 整任务暂停等冷却 → 自动续下」逻辑。
+// 已验证：整文件版 = 基线 + 熔断改动，其余部分逐字节一致。
+// 这样从仓库构建的镜像与 NAS 热挂载的行为完全一致。
+add('server/src/service/download.js', 'server/src/service/download.js');
+
 /* ───────────── 2.9 config.js：新节流项支持环境变量 ───────────── */
 patch('server/src/util/config.js',
   "  'runtime.download.concurrency': 'HONGGUO_DOWNLOAD_CONCURRENCY',",
@@ -535,6 +569,13 @@ patch('server/src/util/config.js',
   +   "  'runtime.download.sequential': 'HONGGUO_DOWNLOAD_SEQUENTIAL',\n"
   + "  'runtime.download.interval_ms': 'HONGGUO_DOWNLOAD_INTERVAL_MS',",
   '下载节流配置项支持环境变量');
+
+// 2.9a 合并输出目录配置项支持环境变量
+patch('server/src/util/config.js',
+  "  'runtime.download.dir': 'HONGGUO_DOWNLOAD_DIR',",
+  "  'runtime.download.dir': 'HONGGUO_DOWNLOAD_DIR',\n"
+  + "  'runtime.merge.dir': 'HONGGUO_LOCAL_DIR',",
+  '合并输出目录配置项支持环境变量');
 
 // 2.9b 看门狗配置项支持环境变量
 patch('server/src/util/config.js',
