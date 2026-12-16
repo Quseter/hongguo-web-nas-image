@@ -139,7 +139,7 @@ let taskSeq = 0;
 
 /**
  * 剧名 -> 文件夹名。
- * 直接复用 Client.sanitize（替换 \/:*?"<>| 并截断 60 字），
+ * 直接复用 Client.sanitize（替换 \\/:*?"<>| 并截断 60 字），
  * 再剥掉首尾的点与空格 —— Windows 下 "abc." / "abc " 不是合法目录名。
  * 全被剥掉时退回 series_id，保证目录名非空。
  */
