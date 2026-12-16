@@ -79,6 +79,10 @@
       "_concurrency提示": "非顺序模式下的同时下载集数上限（1-8）。默认 1；可用环境变量 HONGGUO_DOWNLOAD_CONCURRENCY 覆盖",
       "interval_ms": 500,
       "_interval_ms提示": "每集下载完成后的最小间隔（毫秒），防上游请求过密。0 表示不限速；可用环境变量 HONGGUO_DOWNLOAD_INTERVAL_MS 覆盖"
+    },
+    "merge": {
+      "dir": "/local",
+      "_dir提示": "整季合并视频的输出根目录。合并成片写到 <dir>/<剧名>/<剧名 S01E季号>.mp4，与下载目录分开。可用环境变量 HONGGUO_LOCAL_DIR 覆盖（推荐在 compose 里挂载并设置）"
     }
   }
 }
