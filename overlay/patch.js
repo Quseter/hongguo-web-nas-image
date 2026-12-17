@@ -599,8 +599,15 @@ patch('server/src/launcher.js',
   + "  } catch (e) {\n"
   + "    Log.warn('看门狗未能启动（不影响主服务）：' + (e && e.message ? e.message : e));\n"
   + "  }\n\n"
+  + "  // 下载任务自动续下：进程被强杀/看门狗重启后，从 tasks.json 恢复未完成的任务。\n"
+  + "  // 已落盘且校验通过的集直接跳过，坏集清缓存重下；写失败不影响主服务。\n"
+  + "  try {\n"
+  + "    require('./service/download').resume();\n"
+  + "  } catch (e) {\n"
+  + "    Log.warn('下载任务恢复失败（不影响主服务）：' + (e && e.message ? e.message : e));\n"
+  + "  }\n\n"
   + "  // 浏览器交给启动器开：launcher.open_browser 是配置项，",
-  '启动后拉起看门狗子进程');
+  '启动后拉起看门狗 + 恢复下载任务');
 
 /* ───────────── 3. server.js ───────────── */
 patch('server/src/server.js',
