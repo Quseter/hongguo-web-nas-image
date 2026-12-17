@@ -259,14 +259,24 @@ function loadTasks() {
  * downloadOne 内部按已落盘文件跳过完成集，坏集由 verify.js 清缓存重下。
  * @returns {{loaded:number, resumed:number}}
  */
+let didResume = false;
+let resumeResult = { loaded: 0, resumed: 0 };
+
 function resume() {
+  // 幂等：新镜像的 launcher.js 会显式调用一次，模块加载的自动触发又会调一次。
+  // 同一进程只真正恢复一次，避免把同一任务 enqueue 两遍。
+  if (didResume) return resumeResult;
+  didResume = true;
   const loaded = loadTasks();
   const pending = [];
   for (const t of TASKS.values()) {
     if (t.status === 'interrupted') pending.push(t);
   }
   if (loaded > 0) Log.info('已从 tasks.json 恢复 ' + loaded + ' 条任务记录');
-  if (pending.length === 0) return { loaded: loaded, resumed: 0 };
+  if (pending.length === 0) {
+    resumeResult = { loaded: loaded, resumed: 0 };
+    return resumeResult;
+  }
 
   Log.info('检测到 ' + pending.length + ' 条中断任务，尝试自动断点续下');
   let resumed = 0;
@@ -289,7 +299,21 @@ function resume() {
     resumed++;
   }
   saveTasks();
-  return { loaded: loaded, resumed: resumed };
+  resumeResult = { loaded: loaded, resumed: resumed };
+  return resumeResult;
+}
+
+/**
+ * 模块加载时的自动恢复：兼容极空间热挂载场景 —— 容器里的 launcher.js 是旧镜像
+ * 烘焙的，没有 resume 启动钩子，只热挂载了本文件。这里在模块首次被 require 后
+ * 用 setImmediate 延后触发一次 resume()，确保 server.js require 本模块即生效，
+ * 无需重建镜像 / 改 compose。新镜像的 launcher.js 会显式调 resume()，靠 didResume
+ * 幂等去重；测试通过设置 HONGGUO_NO_AUTO_RESUME=1 关闭自动触发。
+ */
+if (!/^(1|true|yes)$/i.test(String(process.env.HONGGUO_NO_AUTO_RESUME || ''))) {
+  setImmediate(function () {
+    try { resume(); } catch (e) { Log.warn('自动恢复下载任务失败：' + errMsg(e)); }
+  });
 }
 
 /**
