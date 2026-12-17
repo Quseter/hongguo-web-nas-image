@@ -11,6 +11,9 @@
  *   3) 失败重试：每集最多尝试 MAX_ATTEMPTS 次（含首次）；
  *   4) 日志：单集成功不输出（批量下载时量太大）；只有每集最终失败
  *      （MAX_ATTEMPTS 次均未成功）与任务结束时各输出一行，便于对照排查。
+ *   5) 任务持久化：任务表写到 <data_dir>/tasks.json（与 library.json 同目录），
+ *      每次状态/进度变化原子落盘；进程启动 resume() 时自动续下未完成任务，
+ *      已存在且校验通过的集直接跳过，坏集清缓存重下。
  *
  * 同步/异步：凡触网或文件 IO 的入口都是 async；路径计算保持同步。
  */
@@ -109,14 +112,22 @@ function updateSettings(p) {
 function enqueue(t, sel, isRetry) {
   t.status = 'queued';
   t.queuedAt = Date.now();
+  // 记住本轮选集：重启续下时用它重建下载列表（只要 index/vid，downloadOne 够用）
+  t.sel = (sel || []).map((e) => ({
+    index: Number(e === null || e === undefined ? 0 : e.index) || 0,
+    vid: String((e && e.vid) === null || (e && e.vid) === undefined ? '' : e.vid),
+  }));
+  saveTasks();
   queueTail = queueTail.then(async function () {
     if (t.status !== 'queued') return;   // 排队期间被取消
     t.status = 'running';
+    saveTasks();
     await run(t, sel, isRetry);
   }).catch(function (e) {
     t.status = 'failed';
     t.error = errMsg(e);
     t.finishedAt = Date.now();
+    saveTasks();
     Log.error('下载任务 ' + t.id + ' 异常终止：' + errMsg(e));
   });
   return queueTail;
@@ -129,13 +140,157 @@ function downloadDir() {
 }
 
 /**
- * 任务表：id -> task。仅内存保存，重启即丢（正在下的文件不受影响，
- * 已落盘的成品都在 download 目录里）。为防无限增长，只保留最近
- * TASK_KEEP 个任务，超出时淘汰最旧的已结束任务。
+ * 任务表：id -> task。内存为权威运行态，同时原子落盘到 <data_dir>/tasks.json。
+ * 进程重启后 resume() 读回未完成任务自动续下；已落盘的成品始终在下载目录，
+ * 任务记录丢失不再等于「下载进度消失」。为防无限增长，只保留最近 TASK_KEEP
+ * 个任务，超出时淘汰最旧的已结束任务。
  */
 const TASKS = new Map();
 const TASK_KEEP = 50;
 let taskSeq = 0;
+
+/* ==================== 任务持久化：tasks.json ====================
+ * 与 library.js 同一套约定：落在 runtime.data_dir（config.json 里是 /data，
+ * 已挂载到 NAS 真实目录）。原子写：先写 .tmp 再 rename，断电不会留半截 JSON。
+ * 每次状态/进度变化都调用 saveTasks()，写失败只 WARN，绝不影响下载主流程。
+ */
+function dataDir() {
+  const d = Config.str('runtime.data_dir', '');
+  if (!d) return path.resolve(__dirname, '..', '..', 'server');
+  return path.isAbsolute(d) ? path.resolve(d) : path.resolve(__dirname, '..', '..', '..', d);
+}
+function tasksFile() { return path.join(dataDir(), 'tasks.json'); }
+
+/** 序列化单条任务：Map（retried）转普通对象，plan/meta 等直接保留。 */
+function serializeTask(t) {
+  const o = {
+    id: t.id, seriesId: t.seriesId, title: t.title, dir: t.dir,
+    total: t.total, done: t.done, files: t.files, failed: t.failed,
+    retried: [], status: t.status, error: t.error, reused: !!t.reused,
+    startedAt: t.startedAt, finishedAt: t.finishedAt,
+    epOffset: t.epOffset, plan: t.plan, seriesDir: t.seriesDir,
+    meta: t.meta, s1: t.s1,
+    circuitWaitMs: t.circuitWaitMs || 0, circuitStop: !!t.circuitStop,
+    // 续跑用的选集：重启后从这些 index/vid 重建 sel，不再请求上游剧集列表
+    sel: (t.sel || []).map((e) => ({ index: Number(e.index) || 0, vid: String(e.vid === null || e.vid === undefined ? '' : e.vid) })),
+  };
+  if (t.retried instanceof Map) {
+    for (const [k, v] of t.retried.entries()) o.retried.push([Number(k), Number(v) || 0]);
+  }
+  return o;
+}
+
+/** 保存整个任务表（同步原子写；序列化失败也不抛）。 */
+function saveTasks() {
+  const file = tasksFile();
+  const tmp = file + '.tmp';
+  try {
+    const dir = path.dirname(file);
+    fs.mkdirSync(dir, { recursive: true });
+    const arr = [];
+    for (const t of TASKS.values()) arr.push(serializeTask(t));
+    fs.writeFileSync(tmp, JSON.stringify({ v: 1, savedAt: Date.now(), tasks: arr }), 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    // 写盘失败（如只读挂载）只警告，下载继续在内存里跑
+    Log.warn('保存任务表失败（不影响下载）：' + errMsg(e));
+  }
+}
+
+/** 从 tasks.json 恢复任务表；文件不存在/损坏返回 0，不抛错。 */
+function loadTasks() {
+  let j = null;
+  try {
+    j = JSON.parse(fs.readFileSync(tasksFile(), 'utf8'));
+  } catch (e) {
+    if (e && e.code !== 'ENOENT') Log.warn('读取 tasks.json 失败，按空任务处理：' + e.message);
+    return 0;
+  }
+  const arr = (j && Array.isArray(j.tasks)) ? j.tasks : [];
+  let n = 0;
+  for (const raw of arr) {
+    if (!raw || typeof raw !== 'object') continue;
+    const id = String(raw.id === null || raw.id === undefined ? '' : raw.id);
+    if (!id) continue;
+    const t = {
+      id: id,
+      seriesId: String(raw.seriesId === null || raw.seriesId === undefined ? '' : raw.seriesId),
+      title: String(raw.title === null || raw.title === undefined ? '' : raw.title),
+      dir: String(raw.dir === null || raw.dir === undefined ? '' : raw.dir),
+      total: Number(raw.total) || 0, done: Number(raw.done) || 0,
+      files: Array.isArray(raw.files) ? raw.files : [],
+      failed: Array.isArray(raw.failed) ? raw.failed : [],
+      retried: new Map(),
+      // 断电时被中断的任务：落盘时还是 running/queued，恢复后统一标为 interrupted，
+      // 由 resume() 决定是否续跑（completed 的任务原样保留作历史）。
+      status: (raw.status === 'running' || raw.status === 'queued') ? 'interrupted' : String(raw.status || 'failed'),
+      error: raw.error === null || raw.error === undefined ? '' : String(raw.error),
+      reused: !!raw.reused, startedAt: Number(raw.startedAt) || Date.now(),
+      finishedAt: Number(raw.finishedAt) || 0,
+      epOffset: Number(raw.epOffset) || 0,
+      plan: (raw.plan && typeof raw.plan === 'object') ? raw.plan : null,
+      seriesDir: String(raw.seriesDir === null || raw.seriesDir === undefined ? '' : raw.seriesDir),
+      meta: (raw.meta && typeof raw.meta === 'object') ? raw.meta : null,
+      s1: (raw.s1 && typeof raw.s1 === 'object') ? raw.s1 : null,
+      circuitWaitMs: Number(raw.circuitWaitMs) || 0,
+      circuitStop: !!raw.circuitStop,
+      sel: Array.isArray(raw.sel) ? raw.sel.map((e) => ({
+        index: Number(e && e.index) || 0,
+        vid: String((e && e.vid) === null || (e && e.vid) === undefined ? '' : (e && e.vid)),
+      })) : [],
+    };
+    if (Array.isArray(raw.retried)) {
+      for (const kv of raw.retried) {
+        if (Array.isArray(kv) && kv.length >= 2) t.retried.set(Number(kv[0]), Number(kv[1]) || 0);
+      }
+    }
+    TASKS.set(id, t);
+    // 任务 id 形如 dl_<timestamp>_<rand>，数字部分参与排序
+    const m = /(\d+)/.exec(id);
+    if (m !== null) taskSeq = Math.max(taskSeq, Number(m[1]) || 0);
+    n++;
+  }
+  return n;
+}
+
+/**
+ * 进程启动后调用：恢复未完成任务并自动续下。
+ * 对每条 interrupted 任务，重建选集对象后走 enqueue()（进全局串行队列），
+ * downloadOne 内部按已落盘文件跳过完成集，坏集由 verify.js 清缓存重下。
+ * @returns {{loaded:number, resumed:number}}
+ */
+function resume() {
+  const loaded = loadTasks();
+  const pending = [];
+  for (const t of TASKS.values()) {
+    if (t.status === 'interrupted') pending.push(t);
+  }
+  if (loaded > 0) Log.info('已从 tasks.json 恢复 ' + loaded + ' 条任务记录');
+  if (pending.length === 0) return { loaded: loaded, resumed: 0 };
+
+  Log.info('检测到 ' + pending.length + ' 条中断任务，尝试自动断点续下');
+  let resumed = 0;
+  for (const t of pending) {
+    // sel 在落盘时已是精简的 {index, vid}，downloadOne 只需要这两个字段
+    const sel = (t.sel || []).map((e) => ({ index: e.index, vid: e.vid }));
+    if (!t.plan || !t.dir || sel.length === 0) {
+      // 老版本任务没存选集/目录：无法重建，标记失败让用户看到后手动重新提交
+      t.status = 'failed';
+      t.finishedAt = Date.now();
+      t.error = '任务记录缺少续下信息（旧版本格式），请重新提交下载';
+      Log.warn('任务 ' + t.id + ' 无法自动续下：缺少选集/目录信息');
+      continue;
+    }
+    // 重置熔断态：新进程里 Guard 是干净的，旧任务的等待计数要清零
+    t.circuitWaitMs = 0;
+    t.circuitStop = false;
+    t.cancelled = false;
+    enqueue(t, sel, false);
+    resumed++;
+  }
+  saveTasks();
+  return { loaded: loaded, resumed: resumed };
+}
 
 /**
  * 剧名 -> 文件夹名。
@@ -388,6 +543,32 @@ async function downloadOne(t, ep) {
   let attempt = 0;   // 真正的取流尝试次数（熔断等待不消耗）
   let epWaits = 0;   // 本集因熔断等待的轮数
 
+  // ===== 断点续下：目标文件已落盘就先验再跳，不重复请求上游 =====
+  // 进程被强杀时已经 copy/rename 完成的集，重启后走这里直接计入完成；
+  // 文件损坏（留下半截/坏帧）的集则清缓存 + 删掉成品，落到下面的正常下载重来。
+  // 注意：校验只在文件已存在时做，首次下载不受影响。
+  const dest0 = path.join(t.dir, Nfo.episodeName(t.plan, idx, t.epOffset));
+  if (fs.existsSync(dest0)) {
+    try {
+      const st0 = fs.statSync(dest0);
+      if (st0.isFile() && st0.size > 0) {
+        const vr0 = await Verify.verifyEpisode(dest0, String(ep.vid));
+        if (vr0.ok) {
+          t.done++;
+          t.files.push({ index: idx, size: st0.size });
+          saveTasks();
+          return true;
+        }
+        // 已落盘但坏：清缓存避免 ensureDecrypted 命中同一个坏文件，并删除成品重下
+        Verify.clearCache(String(ep.vid));
+        try { fs.unlinkSync(dest0); } catch (e2) { /* 删不掉就交给覆盖写 */ }
+        Log.warn('断点续下发现坏文件，清除后重下 ' + label + '：' + vr0.reason);
+      }
+    } catch (e0) {
+      // 校验过程异常（如 ffprobe 不可用）：交给正常流程，不因这里卡住
+    }
+  }
+
   // 用 while 而非 for：熔断期间不能白耗 MAX_ATTEMPTS 次重试
   while (attempt < MAX_ATTEMPTS) {
     if (t.cancelled || t.circuitStop) return false;
@@ -422,6 +603,8 @@ async function downloadOne(t, ep) {
       fs.renameSync(tmp, dest);
       t.done++;
       t.files.push({ index: idx, size: fs.statSync(dest).size });
+      // 每集成功后落盘：强杀/看门狗重启时进度不丢，重启后从断点续下
+      saveTasks();
       // 单集 nfo 不再生成：剧集级 tvshow.nfo / season.nfo 已在任务开始时写好。
       return true;
     } catch (e) {
@@ -444,6 +627,7 @@ async function downloadOne(t, ep) {
     vid: String(ep.vid),
     error: t.circuitStop ? '上游熔断，未能下载' : errMsg(lastErr),
   });
+  saveTasks();
   // 熔断超时导致的跳过不逐集刷屏，任务结束时统一汇总一行
   if (!t.circuitStop) {
     Log.warn('下载失败 ' + label + '：已尝试 ' + MAX_ATTEMPTS + ' 次仍不成功（'
@@ -489,6 +673,7 @@ async function run(t, sel, isRetry) {
   // 用 done 判定而不是「失败数 === 本次集数」：重试时 failed 里还留着
   // 本次没重试的其它失败集，按后者判定会把有成功的任务误标成失败。
   t.status = t.cancelled ? 'cancelled' : (t.done === 0 ? 'failed' : 'done');
+  saveTasks();
   const secs = ((t.finishedAt - t0) / 1000).toFixed(1);
   const failPart = t.failed.length > 0
     ? '，失败 ' + t.failed.length + ' 集（集号：' + t.failed.map((f) => f.index).join('、') + '）'
@@ -588,6 +773,7 @@ function cancel(id) {
   if (t.status !== 'running' && t.status !== 'queued') throw new Error('该任务已结束，无需取消');
   t.cancelled = true;
   if (t.status === 'queued') t.status = 'cancelled';
+  saveTasks();
   Log.info('下载任务 ' + t.id + ' 已被用户取消：' + t.title);
   return t;
 }
@@ -598,6 +784,7 @@ function remove(id) {
   if (t === null) throw new Error('任务不存在或已过期');
   if (t.status === 'running' || t.status === 'queued') throw new Error('任务正在下载或排队中，请先取消');
   TASKS.delete(t.id);
+  saveTasks();
   return t;
 }
 
@@ -813,5 +1000,8 @@ module.exports = {
   remove,
   scanFiles,
   deleteFiles,
+  resume,
+  saveTasks,
+  loadTasks,
   MAX_RETRIES,
 };
