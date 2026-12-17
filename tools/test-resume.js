@@ -15,6 +15,9 @@ const os = require('os');
 const path = require('path');
 const Module = require('module');
 
+// 关闭模块加载时的自动恢复，避免干扰各场景的幂等状态
+process.env.HONGGUO_NO_AUTO_RESUME = '1';
+
 const DL_PATH = path.resolve(__dirname, '..', 'overlay', 'server', 'src', 'service', 'download.js');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-resume-'));
 const dataDir = path.join(TMP, 'data');
